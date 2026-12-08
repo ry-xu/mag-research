@@ -1,0 +1,22 @@
+[package]
+name = "bm-onephase"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust hot-kernels (cdylib + CLI) for opus_onephase one-phase metagenomic inference (zero external deps, SIMD + multi-core)"
+
+[lib]
+name = "bm_onephase"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "bm-onephase"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false

@@ -1,0 +1,2505 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 172a03d..e89d297 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,12 +1,8 @@
+-cmake_minimum_required(VERSION 2.8)
++cmake_minimum_required(VERSION 3.10)
+ project(megahit)
+ set(CMAKE_VERBOSE_MAKEFILE ON)
+ 
+-if (CMAKE_VERSION VERSION_LESS "3.1")
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
+-else ()
+-    set(CMAKE_CXX_STANDARD 11)
+-endif ()
++set(CMAKE_CXX_STANDARD 11)
+ 
+ option(COVERAGE "Generate coverage report" OFF)
+ option(STATIC_BUILD "Build static executation" OFF)
+@@ -42,13 +38,13 @@ find_package(OpenMP REQUIRED)
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DXXH_INLINE_ALL -ftemplate-depth=3000")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wno-unused-function")
+-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprefetch-loop-arrays -funroll-loops")
++set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -funroll-loops")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__XROOT__='\"${CMAKE_SOURCE_DIR}/src\"'")
+ #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__XFILE__='\"$(subst ${CMAKE_SOURCE_DIR}/,,$(abspath $<))\"'")
+ 
+ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${ZLIB_EXE_LINKER_FLAGS} ${OpenMP_EXE_LINKER_FLAGS}")
+ 
+-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
++set(CMAKE_CXX_FLAGS_RELEASE "-O3 -mcpu=native -DNDEBUG")
+ set(CMAKE_CXX_FLAGS_DEBUG "-g -ggdb -O1 -D_LIBCPP_DEBUG -D_GLIBCXX_DEBUG")
+ 
+ if (COVERAGE)
+@@ -67,26 +63,18 @@ endif (TSAN)
+ 
+ message(STATUS "Build type: ${CMAKE_BUILD_TYPE}: ${CMAKE_CXX_FLAGS}")
+ 
+-add_executable(megahit_core ${OTHER_SOURCE} ${ASMBL_SOURCE} ${IDBA_SOURCE} ${SDBG_SOURCE} ${LCASM_SOURCE} ${SEQ_SOURCE}
+-        ${CX1_SOURCE} ${TOOLKIT_SOURCE})
+-add_executable(megahit_core_popcnt ${OTHER_SOURCE} ${ASMBL_SOURCE} ${IDBA_SOURCE} ${SDBG_SOURCE} ${LCASM_SOURCE} ${SEQ_SOURCE}
+-        ${CX1_SOURCE} ${TOOLKIT_SOURCE})
+ add_executable(megahit_core_no_hw_accel ${OTHER_SOURCE} ${ASMBL_SOURCE} ${IDBA_SOURCE} ${SDBG_SOURCE} ${LCASM_SOURCE}
+         ${SEQ_SOURCE} ${CX1_SOURCE} ${TOOLKIT_SOURCE})
+-set_target_properties(megahit_core PROPERTIES COMPILE_FLAGS "-mbmi2 -DUSE_BMI2 -mpopcnt")
+-set_target_properties(megahit_core_popcnt PROPERTIES COMPILE_FLAGS "-mpopcnt")
+ 
+-if (STATIC_BUILD)
+-    # TODO dirty
+-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -static")
+-    set_target_properties(megahit_core megahit_core_popcnt megahit_core_no_hw_accel PROPERTIES LINK_SEARCH_START_STATIC ON)
+-    set_target_properties(megahit_core megahit_core_popcnt megahit_core_no_hw_accel PROPERTIES LINK_SEARCH_END_STATIC ON)
+-endif (STATIC_BUILD)
+-
+-target_link_libraries(megahit_core ${ZLIB_LIBRARIES})
+-target_link_libraries(megahit_core_popcnt ${ZLIB_LIBRARIES})
+ target_link_libraries(megahit_core_no_hw_accel ${ZLIB_LIBRARIES})
+ 
++add_custom_target(megahit_core ALL
++        COMMAND ${CMAKE_COMMAND} -E create_symlink megahit_core_no_hw_accel megahit_core
++        DEPENDS megahit_core_no_hw_accel)
++add_custom_target(megahit_core_popcnt ALL
++        COMMAND ${CMAKE_COMMAND} -E create_symlink megahit_core_no_hw_accel megahit_core_popcnt
++        DEPENDS megahit_core_no_hw_accel)
++
+ add_custom_target(
+         megahit ALL
+         COMMAND cp ${CMAKE_SOURCE_DIR}/src/megahit .
+@@ -113,6 +101,6 @@ add_custom_target(
+ add_dependencies(megahit megahit_core megahit_core_popcnt megahit_core_no_hw_accel megahit_toolkit)
+ add_dependencies(simple_test megahit)
+ 
+-install(TARGETS megahit_core megahit_core_popcnt megahit_core_no_hw_accel DESTINATION bin)
++install(TARGETS megahit_core_no_hw_accel DESTINATION bin)
+ install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/megahit ${CMAKE_CURRENT_BINARY_DIR}/megahit_toolkit DESTINATION bin)
+ install(DIRECTORY test_data DESTINATION share/${PROJECT_NAME})
+diff --git a/src/assembly/contig_output.cpp b/src/assembly/contig_output.cpp
+index 76835ab..a6df2da 100644
+--- a/src/assembly/contig_output.cpp
++++ b/src/assembly/contig_output.cpp
+@@ -71,13 +71,13 @@ void OutputContigs(UnitigGraph &graph, ContigWriter *contig_writer,
+ #pragma omp parallel for
+   for (UnitigGraph::size_type i = 0; i < graph.size(); ++i) {
+     auto adapter = graph.MakeVertexAdapter(i);
++    if (change_only && !adapter.IsChanged()) {
++      continue;
++    }
+     double multi = change_only ? 1
+                                : std::min(static_cast<double>(kMaxMul),
+                                           adapter.GetAvgDepth());
+     std::string ascii_contig = graph.VertexToDNAString(adapter);
+-    if (change_only && !adapter.IsChanged()) {
+-      continue;
+-    }
+ 
+     if (adapter.IsLoop()) {
+       int flag = contig_flag::kLoop | contig_flag::kStandalone;
+diff --git a/src/assembly/sdbg_pruning.cpp b/src/assembly/sdbg_pruning.cpp
+index 0d350dd..f7300a0 100644
+--- a/src/assembly/sdbg_pruning.cpp
++++ b/src/assembly/sdbg_pruning.cpp
+@@ -147,12 +147,51 @@ int64_t Trim(SDBG &dbg, int len, AtomicBitVector &ignored) {
+ uint64_t RemoveTips(SDBG &dbg, int max_tip_len) {
+   uint64_t number_tips = 0;
+   SimpleTimer timer;
+-  AtomicBitVector ignored(dbg.size());
+-
++  const uint64_t N = dbg.size();
++  AtomicBitVector ignored(N);
++
++  if (dbg.HasDirectLF()) {
++    // Fast 1-bit-per-node pass to identify nodes with >=1 valid outgoing edge
++    AtomicBitVector node_has_valid(N);
++    const unsigned n_chunks = 64;
++    uint64_t step = (N + n_chunks - 1) / n_chunks;
++    if (step == 0) step = 1;
++#pragma omp parallel for schedule(static)
++    for (unsigned c = 0; c < n_chunks; ++c) {
++      uint64_t s = c * step;
++      uint64_t e = std::min(N, (c + 1) * step);
++      if (s >= e) continue;
++      if (s > 0) {
++        while (s < e && !dbg.IsLastOrTip(s - 1)) ++s;
++      }
++      while (e < N && !dbg.IsLastOrTip(e - 1)) ++e;
++      bool has_v = false;
++      for (uint64_t i = s; i < e; ++i) {
++        has_v |= dbg.IsValidEdge(i);
++        if (dbg.IsLastOrTip(i)) {
++          if (has_v) node_has_valid.set(i);
++          has_v = false;
++        }
++      }
++    }
++#pragma omp parallel for schedule(static)
++    for (uint64_t id = 0; id < N; ++id) {
++      if (!dbg.IsValidEdge(id)) {
++        ignored.set(id);
++      } else if (node_has_valid.at(dbg.Forward(id)) &&
++                 dbg.IsValidEdge(dbg.Backward(id))) {
++        // Has >=1 valid out AND >=1 valid in -> neither indegree-0 nor outdegree-0
++        ignored.set(id);
++      } else if (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id)) {
++        ignored.set(id);
++      }
++    }
++  } else {
+ #pragma omp parallel for
+-  for (uint64_t id = 0; id < dbg.size(); ++id) {
+-    if (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id)) {
+-      ignored.set(id);
++    for (uint64_t id = 0; id < N; ++id) {
++      if (!dbg.EdgeIndegreeZero(id) && !dbg.EdgeOutdegreeZero(id)) {
++        ignored.set(id);
++      }
+     }
+   }
+ 
+diff --git a/src/assembly/unitig_graph.cpp b/src/assembly/unitig_graph.cpp
+index 7d6e3a1..b681853 100644
+--- a/src/assembly/unitig_graph.cpp
++++ b/src/assembly/unitig_graph.cpp
+@@ -14,72 +14,121 @@ UnitigGraph::UnitigGraph(SDBG *sdbg)
+     : sdbg_(sdbg), adapter_impl_(this), sudo_adapter_impl_(this) {
+   id_map_.clear();
+   vertices_.clear();
+-  SpinLock path_lock;
+   AtomicBitVector locks(sdbg_->size());
++  // Precompute 1-bit-per-edge node_unique_out in one sequential pass (~10ms):
++  // node_unique_out.at(L) == 1 iff node ending at L (where IsLast(L)) has exact
++  // outdegree == 1. Eliminates ~99% of random DRAM loads in the 131M edge scan.
++  const uint64_t N = sdbg_->size();
++  kmlib::AtomicBitVector<uint64_t> node_unique_out(N);
++  if (sdbg_->HasDirectLF()) {
++    const unsigned n_chunks = 64;
++    uint64_t step = (N + n_chunks - 1) / n_chunks;
++    if (step == 0) step = 1;
++#pragma omp parallel for schedule(static)
++    for (unsigned c = 0; c < n_chunks; ++c) {
++      uint64_t s = c * step;
++      uint64_t e = std::min(N, (c + 1) * step);
++      if (s >= e) continue;
++      // Align start to the first edge AFTER a last-or-tip boundary
++      if (s > 0) {
++        while (s < e && !sdbg_->IsLastOrTip(s - 1)) ++s;
++      }
++      // Extend end to complete the last node starting inside [s, e)
++      while (e < N && !sdbg_->IsLastOrTip(e - 1)) ++e;
++      unsigned valid_in_node = 0;
++      for (uint64_t i = s; i < e; ++i) {
++        valid_in_node += sdbg_->IsValidEdge(i);
++        if (sdbg_->IsLastOrTip(i)) {
++          if (valid_in_node == 1) {
++            node_unique_out.set(i);
++          }
++          valid_in_node = 0;
++        }
++      }
++    }
++  }
+   size_t count_palindrome = 0;
++  int max_t = omp_get_max_threads();
++  std::vector<std::vector<UnitigGraphVertex>> local_verts(max_t);
+ // assemble simple paths
+-#pragma omp parallel for reduction(+ : count_palindrome)
+-  for (uint64_t edge_idx = 0; edge_idx < sdbg_->size(); ++edge_idx) {
+-    if (sdbg_->IsValidEdge(edge_idx) &&
+-        sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
+-        locks.try_lock(edge_idx)) {
+-      bool will_be_added = true;
+-      uint64_t cur_edge = edge_idx;
+-      uint64_t prev_edge;
+-      int64_t depth = sdbg_->EdgeMultiplicity(edge_idx);
+-      uint32_t length = 1;
+-
+-      while ((prev_edge = sdbg_->PrevSimplePathEdge(cur_edge)) !=
+-             SDBG::kNullID) {
+-        cur_edge = prev_edge;
+-        if (!locks.try_lock(cur_edge)) {
+-          will_be_added = false;
+-          break;
++#pragma omp parallel reduction(+ : count_palindrome)
++  {
++    int tid = omp_get_thread_num();
++    auto &lv = local_verts[tid];
++    const bool fast_scan = sdbg_->HasDirectLF();
++#pragma omp for schedule(dynamic, 16384)
++    for (uint64_t edge_idx = 0; edge_idx < N; ++edge_idx) {
++      if (!sdbg_->IsValidEdge(edge_idx) || locks.at(edge_idx)) continue;
++      if (fast_scan) {
++        uint64_t dest = sdbg_->Forward(edge_idx);
++        if (node_unique_out.at(dest) && sdbg_->DestHasUniqueIncoming(edge_idx)) {
++          continue;  // Guaranteed interior simple-path edge (NextSimplePathEdge != kNullID)
+         }
+-        depth += sdbg_->EdgeMultiplicity(cur_edge);
+-        ++length;
+       }
++      if (sdbg_->NextSimplePathEdge(edge_idx) == SDBG::kNullID &&
++          locks.try_lock(edge_idx)) {
++        bool will_be_added = true;
++        uint64_t cur_edge = edge_idx;
++        uint64_t prev_edge;
++        int64_t depth = sdbg_->EdgeMultiplicity(edge_idx);
++        uint32_t length = 1;
+ 
+-      if (!will_be_added) {
+-        continue;
+-      }
+-
+-      uint64_t rc_start = sdbg_->EdgeReverseComplement(edge_idx);
+-      uint64_t rc_end;
+-      assert(rc_start != SDBG::kNullID);
+-
+-      if (!locks.try_lock(rc_start)) {
+-        rc_end = sdbg_->EdgeReverseComplement(cur_edge);
+-        if (std::max(edge_idx, cur_edge) < std::max(rc_start, rc_end)) {
+-          will_be_added = false;
+-        }
+-      } else {
+-        // lock through the rc path
+-        uint64_t rc_cur_edge = rc_start;
+-        rc_end = rc_cur_edge;
+-        bool extend_full = true;
+-        while ((rc_cur_edge = sdbg_->NextSimplePathEdge(rc_cur_edge)) !=
++        while ((prev_edge = sdbg_->PrevSimplePathEdge(cur_edge)) !=
+                SDBG::kNullID) {
+-          rc_end = rc_cur_edge;
+-          if (!locks.try_lock(rc_cur_edge)) {
+-            extend_full = false;
++          cur_edge = prev_edge;
++          if (!locks.try_lock(cur_edge)) {
++            will_be_added = false;
+             break;
+           }
++          depth += sdbg_->EdgeMultiplicity(cur_edge);
++          ++length;
++        }
++
++        if (!will_be_added) {
++          continue;
+         }
+-        if (!extend_full) {
++
++        uint64_t rc_start = sdbg_->EdgeReverseComplement(edge_idx);
++        uint64_t rc_end;
++        assert(rc_start != SDBG::kNullID);
++
++        if (!locks.try_lock(rc_start)) {
+           rc_end = sdbg_->EdgeReverseComplement(cur_edge);
+-          assert(rc_end != SDBG::kNullID);
++          if (std::max(edge_idx, cur_edge) < std::max(rc_start, rc_end)) {
++            will_be_added = false;
++          }
++        } else {
++          // lock through the rc path
++          uint64_t rc_cur_edge = rc_start;
++          rc_end = rc_cur_edge;
++          bool extend_full = true;
++          while ((rc_cur_edge = sdbg_->NextSimplePathEdge(rc_cur_edge)) !=
++                 SDBG::kNullID) {
++            rc_end = rc_cur_edge;
++            if (!locks.try_lock(rc_cur_edge)) {
++              extend_full = false;
++              break;
++            }
++          }
++          if (!extend_full) {
++            rc_end = sdbg_->EdgeReverseComplement(cur_edge);
++            assert(rc_end != SDBG::kNullID);
++          }
+         }
+-      }
+ 
+-      if (will_be_added) {
+-        std::lock_guard<SpinLock> lk(path_lock);
+-        vertices_.emplace_back(cur_edge, edge_idx, rc_start, rc_end, depth,
+-                               length);
+-        count_palindrome += cur_edge == rc_start;
++        if (will_be_added) {
++          lv.emplace_back(cur_edge, edge_idx, rc_start, rc_end, depth, length);
++          count_palindrome += cur_edge == rc_start;
++        }
+       }
+     }
+   }
++  for (int t = 0; t < max_t; ++t) {
++    for (const auto &v : local_verts[t]) {
++      vertices_.push_back(v);
++    }
++    local_verts[t].clear();
++  }
+   xinfo("Graph size without loops: {}, palindrome: {}\n", vertices_.size(),
+         count_palindrome);
+ 
+@@ -364,7 +413,7 @@ std::string UnitigGraph::VertexToDNAString(VertexAdapter v) {
+     int8_t cur_char = sdbg_->GetW(cur_edge);
+     label.push_back("ACGT"[cur_char > 4 ? (cur_char - 5) : (cur_char - 1)]);
+ 
+-    cur_edge = sdbg_->PrevSimplePathEdge(cur_edge);
++    cur_edge = sdbg_->FastSimplePrevEdge(cur_edge);
+     if (cur_edge == SDBG::kNullID) {
+       xfatal("{}, {}, {}, {}, ({}, {}), {}, {}\n", v.b(), v.e(), v.rb(), v.re(),
+              sdbg_->EdgeReverseComplement(v.e()),
+diff --git a/src/idba/contig_graph.cpp b/src/idba/contig_graph.cpp
+index d97d150..052291e 100644
+--- a/src/idba/contig_graph.cpp
++++ b/src/idba/contig_graph.cpp
+@@ -90,6 +90,7 @@ void ContigGraph::ClearStatus() {
+ 
+ int64_t ContigGraph::Trim(int min_length) {
+   uint64_t old_num_vertices = vertices_.size();
++  bool any_dead = false;
+ 
+   for (int64_t i = 0; i < (int64_t)vertices_.size(); ++i) {
+     if (vertices_[i].contig().size() == kmer_size_ &&
+@@ -101,8 +102,10 @@ int64_t ContigGraph::Trim(int min_length) {
+         (vertices_[i].in_edges().size() + vertices_[i].out_edges().size() <=
+          1)) {
+       vertices_[i].status().SetDeadFlag();
++      any_dead = true;
+     }
+   }
++  if (!any_dead) return 0;
+   Refresh();
+   MergeSimplePaths();
+ 
+diff --git a/src/idba/hash_graph.cpp b/src/idba/hash_graph.cpp
+index 3c509f8..49df562 100644
+--- a/src/idba/hash_graph.cpp
++++ b/src/idba/hash_graph.cpp
+@@ -28,19 +28,29 @@ int64_t HashGraph::InsertKmers(const Sequence &seq) {
+   if (seq.size() < kmer_size_) return 0;
+ 
+   IdbaKmer kmer(kmer_size_);
++  IdbaKmer rev_kmer(kmer_size_);
+   int length = 0;
+   int64_t num_kmers = 0;
+   for (uint64_t i = 0; i < seq.size(); ++i) {
+-    kmer.ShiftAppend(seq[i]);
+-    length = (seq[i] < 4) ? length + 1 : 0;
++    uint8_t c = seq[i];
++    if (c < 4) {
++      kmer.ShiftAppend(c);
++      rev_kmer.ShiftPreappend(3 - c);
++      ++length;
++    } else {
++      kmer.ShiftAppend(0);
++      rev_kmer.ShiftPreappend(3);
++      length = 0;
++    }
+ 
+     if (length < (int)kmer_size_) continue;
+ 
+-    IdbaKmer key = kmer.unique_format();
++    bool is_rev = !(kmer < rev_kmer);
++    const IdbaKmer &key = is_rev ? rev_kmer : kmer;
+     HashGraphVertex &vertex =
+         vertex_table_.find_or_insert(HashGraphVertex(key));
+     vertex.count() += 1;
+-    HashGraphVertexAdaptor adaptor(&vertex, kmer != key);
++    HashGraphVertexAdaptor adaptor(&vertex, is_rev && (kmer != rev_kmer));
+ 
+     if (length > (int)kmer_size_ && seq[i - kmer_size_] < 4)
+       adaptor.in_edges().Add(3 - seq[i - kmer_size_]);
+@@ -57,19 +67,29 @@ int64_t HashGraph::InsertUncountKmers(const Sequence &seq) {
+   if (seq.size() < kmer_size_) return 0;
+ 
+   IdbaKmer kmer(kmer_size_);
++  IdbaKmer rev_kmer(kmer_size_);
+   int length = 0;
+   int64_t num_kmers = 0;
+   for (uint64_t i = 0; i < seq.size(); ++i) {
+-    kmer.ShiftAppend(seq[i]);
+-    length = (seq[i] < 4) ? length + 1 : 0;
++    uint8_t c = seq[i];
++    if (c < 4) {
++      kmer.ShiftAppend(c);
++      rev_kmer.ShiftPreappend(3 - c);
++      ++length;
++    } else {
++      kmer.ShiftAppend(0);
++      rev_kmer.ShiftPreappend(3);
++      length = 0;
++    }
+ 
+     if (length < (int)kmer_size_) continue;
+ 
+-    IdbaKmer key = kmer.unique_format();
++    bool is_rev = !(kmer < rev_kmer);
++    const IdbaKmer &key = is_rev ? rev_kmer : kmer;
+ 
+     HashGraphVertex &vertex =
+         vertex_table_.find_or_insert(HashGraphVertex(key));
+-    HashGraphVertexAdaptor adaptor(&vertex, kmer != key);
++    HashGraphVertexAdaptor adaptor(&vertex, is_rev && (kmer != rev_kmer));
+ 
+     if (length > (int)kmer_size_ && seq[i - kmer_size_] < 4)
+       adaptor.in_edges().Add(3 - seq[i - kmer_size_]);
+diff --git a/src/idba/hash_table.h b/src/idba/hash_table.h
+index a3593f5..9b9dae0 100644
+--- a/src/idba/hash_table.h
++++ b/src/idba/hash_table.h
+@@ -312,6 +312,7 @@ class HashTableST {
+ 
+     node_type *p = pool_.construct();
+     p->value = value;
++    if (buckets_[index] == NULL) dirty_buckets_.push_back(static_cast<uint32_t>(index));
+     p->next = buckets_[index];
+     buckets_[index] = p;
+     ++size_;
+@@ -354,6 +355,7 @@ class HashTableST {
+ 
+     node_type *p = pool_.construct();
+     p->value = value;
++    if (buckets_[index] == NULL) dirty_buckets_.push_back(static_cast<uint32_t>(index));
+     p->next = buckets_[index];
+     buckets_[index] = p;
+     ++size_;
+@@ -430,15 +432,25 @@ class HashTableST {
+ 
+   template <typename UnaryProc>
+   UnaryProc &for_each(UnaryProc &op) {
+-    for (int64_t i = 0; i < (int64_t)buckets_.size(); ++i) {
+-      for (node_type *node = buckets_[i]; node; node = node->next)
+-        op(node->value);
++    if (size_ == 0) return op;
++    if (!dirty_buckets_.empty() && dirty_buckets_.size() * 4 < buckets_.size()) {
++      std::sort(dirty_buckets_.begin(), dirty_buckets_.end());
++      for (uint32_t idx : dirty_buckets_) {
++        for (node_type *node = buckets_[idx]; node; node = node->next)
++          op(node->value);
++      }
++    } else {
++      for (int64_t i = 0; i < (int64_t)buckets_.size(); ++i) {
++        for (node_type *node = buckets_[i]; node; node = node->next)
++          op(node->value);
++      }
+     }
+     return op;
+   }
+ 
+   template <typename UnaryProc>
+   UnaryProc &for_each(UnaryProc &op) const {
++    if (size_ == 0) return op;
+     for (int64_t i = 0; i < (int64_t)buckets_.size(); ++i) {
+       for (node_type *node = buckets_[i]; node; node = node->next)
+         op(node->value);
+@@ -490,17 +502,33 @@ class HashTableST {
+   void clear() {
+     size_ = 0;
+ 
+-    for (int64_t i = 0; i < (int64_t)buckets_.size(); ++i) {
+-      node_type *node = buckets_[i];
+-      while (node) {
+-        node_type *p = node;
+-        node = node->next;
+-        pool_.destroy(p);
++    if (!dirty_buckets_.empty()) {
++      for (uint32_t idx : dirty_buckets_) {
++        node_type *node = buckets_[idx];
++        while (node) {
++          node_type *p = node;
++          node = node->next;
++          pool_.destroy(p);
++        }
++        buckets_[idx] = NULL;
++      }
++      dirty_buckets_.clear();
++    } else {
++      for (int64_t i = 0; i < (int64_t)buckets_.size(); ++i) {
++        node_type *node = buckets_[i];
++        while (node) {
++          node_type *p = node;
++          node = node->next;
++          pool_.destroy(p);
++        }
++        buckets_[i] = NULL;
+       }
+-      buckets_[i] = NULL;
+     }
+ 
+-    pool_.clear();
++    if (buckets_.size() != kDefaultNumBuckets) {
++      buckets_.assign(kDefaultNumBuckets, NULL);
++    }
++    pool_.reset_reuse();
+   }
+ 
+  private:
+@@ -523,6 +551,7 @@ class HashTableST {
+ 
+     std::vector<node_type *> old_buckets(new_num_buckets, NULL);
+     old_buckets.swap(buckets_);
++    dirty_buckets_.clear();
+ 
+     if (new_num_buckets > old_buckets.size()) {
+       for (int64_t i = 0; i < (int64_t)old_buckets.size(); ++i) {
+@@ -530,6 +559,7 @@ class HashTableST {
+         while (node) {
+           node_type *next = node->next;
+           uint64_t index = bucket_index_value(node->value);
++          if (buckets_[index] == NULL) dirty_buckets_.push_back(static_cast<uint32_t>(index));
+           node->next = buckets_[index];
+           buckets_[index] = node;
+           node = next;
+@@ -542,6 +572,7 @@ class HashTableST {
+           uint64_t hash_value = hash(node->value);
+           uint64_t index = bucket_index(hash_value);
+           node_type *next = node->next;
++          if (buckets_[index] == NULL) dirty_buckets_.push_back(static_cast<uint32_t>(index));
+           node->next = buckets_[index];
+           buckets_[index] = node;
+           node = next;
+@@ -556,6 +587,7 @@ class HashTableST {
+ 
+   PoolST<node_type> pool_;
+   std::vector<node_type *> buckets_;
++  std::vector<uint32_t> dirty_buckets_;
+   uint64_t size_;
+ };
+ 
+diff --git a/src/idba/kmer.h b/src/idba/kmer.h
+index 5bb8387..b2fde2a 100644
+--- a/src/idba/kmer.h
++++ b/src/idba/kmer.h
+@@ -98,7 +98,18 @@ class IdbaKmer {
+   void ShiftAppend(uint8_t ch) {
+     ch &= 3;
+     uint32_t kmer_size = size();
++    if (kmer_size <= 32) {
++      data_[0] = (data_[0] >> 2) | (uint64_t(ch) << ((kmer_size - 1) << 1));
++      return;
++    }
+     uint32_t used_words = (kmer_size + 31) >> 5;
++    if (used_words < kNumUint64) {
++      for (unsigned i = 0; i + 1 < used_words; ++i)
++        data_[i] = (data_[i] >> 2) | (data_[i + 1] << 62);
++      data_[used_words - 1] = (data_[used_words - 1] >> 2) |
++                              (uint64_t(ch) << (((kmer_size - 1) & 31) << 1));
++      return;
++    }
+ 
+     resize(0);
+ 
+@@ -113,7 +124,21 @@ class IdbaKmer {
+   void ShiftPreappend(uint8_t ch) {
+     ch &= 3;
+     uint32_t kmer_size = size();
++    if (kmer_size <= 32) {
++      uint64_t v = (data_[0] << 2) | ch;
++      if (kmer_size < 32) v &= (1ULL << (kmer_size << 1)) - 1;
++      data_[0] = v;
++      return;
++    }
+     uint32_t used_words = (kmer_size + 31) >> 5;
++    if (used_words < kNumUint64) {
++      for (int i = used_words - 1; i > 0; --i)
++        data_[i] = (data_[i] << 2) | (data_[i - 1] >> 62);
++      data_[0] = (data_[0] << 2) | ch;
++      if ((kmer_size & 31) != 0)
++        data_[used_words - 1] &= (1ULL << ((kmer_size & 31) << 1)) - 1;
++      return;
++    }
+ 
+     resize(0);
+ 
+diff --git a/src/idba/pool.h b/src/idba/pool.h
+index a6c5c16..00523c9 100644
+--- a/src/idba/pool.h
++++ b/src/idba/pool.h
+@@ -128,6 +128,22 @@ class PoolST {
+     chunk_size_ = kMinChunkSTSize;
+   }
+ 
++  void reset_reuse() {
++    if (chunks_.empty()) {
++      clear();
++      return;
++    }
++    // Keep the largest chunk allocated and release smaller ones for zero-malloc reuse
++    chunk_type keep = chunks_.back();
++    for (unsigned i = 0; i + 1 < chunks_.size(); ++i)
++      alloc_.deallocate(chunks_[i].address, chunks_[i].size);
++    chunks_.resize(1);
++    chunks_[0] = keep;
++    heads_[0] = NULL;
++    buffers_[0] = buffer_type(keep.address, keep.size, 0);
++    chunk_size_ = keep.size < kMaxChunkSTSize ? (keep.size << 1) : kMaxChunkSTSize;
++  }
++
+  private:
+   PoolST(const pool_type &);
+   const pool_type &operator=(const pool_type &);
+diff --git a/src/iterate/contig_flank_index.h b/src/iterate/contig_flank_index.h
+index 22872ba..b20e1e1 100644
+--- a/src/iterate/contig_flank_index.h
++++ b/src/iterate/contig_flank_index.h
+@@ -5,6 +5,7 @@
+ #ifndef MEGAHIT_JUNCION_INDEX_H
+ #define MEGAHIT_JUNCION_INDEX_H
+ 
++#include <omp.h>
+ #include <sdbg/sdbg_def.h>
+ #include <utils/utils.h>
+ #include "parallel_hashmap/phmap.h"
+@@ -28,63 +29,93 @@ class ContigFlankIndex {
+   size_t size() const { return hash_index_.size(); }
+ 
+   void FeedBatchContigs(SeqPackage &seq_pkg, const std::vector<float> &mul) {
+-    SpinLock lock;
+-#pragma omp parallel for
+-    for (size_t i = 0; i < seq_pkg.seq_count(); ++i) {
+-      auto seq_view = seq_pkg.GetSeqView(i);
+-      size_t seq_len = seq_view.length();
+-      if (seq_len < k_ + 1) {
+-        continue;
+-      }
+-      for (int strand = 0; strand < 2; ++strand) {
+-        auto get_jth_char = [&seq_view, strand,
+-                             seq_len](unsigned j) -> uint8_t {
+-          uint8_t c = seq_view.base_at(strand == 0 ? j : (seq_len - 1 - j));
+-          return strand == 0 ? c : 3u ^ c;
+-        };
+-
+-        KmerType kmer;
+-        for (unsigned j = 0; j < k_ + 1; ++j) {
+-          kmer.ShiftAppend(get_jth_char(j), k_ + 1);
+-        }
+-        if (kmer.IsPalindrome(k_ + 1)) {
++    int max_t = omp_get_max_threads();
++    std::vector<std::vector<Flank>> local_flanks(max_t);
++#pragma omp parallel
++    {
++      int tid = omp_get_thread_num();
++      auto &lf = local_flanks[tid];
++#pragma omp for schedule(static)
++      for (size_t i = 0; i < seq_pkg.seq_count(); ++i) {
++        auto seq_view = seq_pkg.GetSeqView(i);
++        size_t seq_len = seq_view.length();
++        if (seq_len < k_ + 1) {
+           continue;
+         }
++        for (int strand = 0; strand < 2; ++strand) {
++          auto get_jth_char = [&seq_view, strand,
++                               seq_len](unsigned j) -> uint8_t {
++            uint8_t c = seq_view.base_at(strand == 0 ? j : (seq_len - 1 - j));
++            return strand == 0 ? c : 3u ^ c;
++          };
+ 
+-        unsigned ext_len =
+-            std::min(static_cast<size_t>(step_ - 1), seq_len - (k_ + 1));
+-        uint64_t ext_seq = 0;
+-        for (unsigned j = 0; j < ext_len; ++j) {
+-          ext_seq |= uint64_t(get_jth_char(k_ + 1 + j)) << j * 2;
+-        }
++          KmerType kmer;
++          for (unsigned j = 0; j < k_ + 1; ++j) {
++            kmer.ShiftAppend(get_jth_char(j), k_ + 1);
++          }
++          if (kmer.IsPalindrome(k_ + 1)) {
++            continue;
++          }
+ 
+-        {
+-          std::lock_guard<SpinLock> lk(lock);
+-          auto res = hash_index_.emplace(kmer, FlankInfo{ext_seq, ext_len});
+-          if (!res.second) {
+-            auto old_len = res.first->aux.ext_len;
+-            auto old_seq = res.first->aux.ext_seq;
+-            if (old_len < ext_len ||
+-                (old_len == ext_len && old_seq < ext_seq)) {
+-              hash_index_.erase(res.first);
+-              res = hash_index_.emplace(kmer, FlankInfo{ext_seq, ext_len});
+-              assert(res.second);
+-            }
++          unsigned ext_len =
++              std::min(static_cast<size_t>(step_ - 1), seq_len - (k_ + 1));
++          uint64_t ext_seq = 0;
++          for (unsigned j = 0; j < ext_len; ++j) {
++            ext_seq |= uint64_t(get_jth_char(k_ + 1 + j)) << j * 2;
++          }
++
++          lf.emplace_back(kmer, FlankInfo{ext_seq, ext_len, 0.0f});
++          if (seq_len == k_ + 1) {
++            break;
+           }
+         }
+-        if (seq_len == k_ + 1) {
+-          break;
++      }
++    }
++    size_t add_n = 0;
++    for (int t = 0; t < max_t; ++t) add_n += local_flanks[t].size();
++    hash_index_.reserve(hash_index_.size() + add_n);
++    for (int t = 0; t < max_t; ++t) {
++      for (const auto &fl : local_flanks[t]) {
++        auto res = hash_index_.emplace(fl);
++        if (!res.second) {
++          auto old_len = res.first->aux.ext_len;
++          auto old_seq = res.first->aux.ext_seq;
++          if (old_len < fl.aux.ext_len ||
++              (old_len == fl.aux.ext_len && old_seq < fl.aux.ext_seq)) {
++            hash_index_.erase(res.first);
++            res = hash_index_.emplace(fl);
++            assert(res.second);
++          }
+         }
+       }
+     }
++    bloom_built_ = false;
++  }
++
++  void EnsureBloom() const {
++    if (bloom_built_) return;
++    size_t n = hash_index_.size();
++    size_t bwords = 64;
++    while (bwords < n) bwords <<= 1;  // 64 bits/key -> ~0.1% FP, L2-resident
++    bloom_.assign(bwords, 0ULL);
++    bloom_mask_ = bwords - 1;
++    KmerHash hasher;
++    for (const auto &fl : hash_index_) {
++      uint64_t h = hasher(fl);
++      uint64_t bmask = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));
++      bloom_[(h >> 12) & bloom_mask_] |= bmask;
++    }
++    bloom_built_ = true;
+   }
+ 
+   template <class CollectorType>
+   size_t FindNextKmersFromReads(const SeqPackage &seq_pkg,
+                                 CollectorType *out) const {
+-    std::vector<bool> kmer_exist;
++    EnsureBloom();
++    std::vector<uint8_t> kmer_exist;
+     std::vector<float> kmer_mul;
+     size_t num_aligned_reads = 0;
++    KmerHash hasher;
+ 
+ #pragma omp parallel for reduction(+ : num_aligned_reads) private(kmer_exist, kmer_mul)
+     for (unsigned seq_id = 0; seq_id < seq_pkg.seq_count(); ++seq_id) {
+@@ -95,10 +126,8 @@ class ContigFlankIndex {
+       }
+ 
+       bool success = false;
+-      kmer_exist.clear();
+-      kmer_exist.resize(length, false);
+-      kmer_mul.clear();
+-      kmer_mul.resize(length, 0);
++      kmer_exist.assign(length, 0);
++      kmer_mul.assign(length, 0);
+ 
+       Flank flank, rflank;
+       auto &kmer = flank.kmer;
+@@ -115,43 +144,52 @@ class ContigFlankIndex {
+         unsigned next_pos = cur_pos + 1;
+ 
+         if (!kmer_exist[cur_pos]) {
+-          auto iter = hash_index_.find(flank);
+-          if (iter != hash_index_.end()) {
+-            kmer_exist[cur_pos] = true;
+-            uint64_t ext_seq = iter->aux.ext_seq;
+-            unsigned ext_len = iter->aux.ext_len;
+-            float mul = iter->aux.mul;
+-            kmer_mul[cur_pos] = mul;
+-
+-            for (unsigned j = 0; j < ext_len && cur_pos + k_ + 1 + j < length;
+-                 ++j, ++next_pos) {
+-              if (seq_view.base_at(cur_pos + k_ + 1 + j) ==
+-                  ((ext_seq >> j * 2u) & 3u)) {
+-                kmer_exist[cur_pos + j + 1] = true;
+-                kmer_mul[cur_pos + j + 1] = mul;
+-              } else {
+-                break;
++          uint64_t hf = hasher(flank);
++          uint64_t bmf = (1ULL << (hf & 63)) | (1ULL << ((hf >> 6) & 63));
++          if ((bloom_[(hf >> 12) & bloom_mask_] & bmf) == bmf) {
++            auto iter = hash_index_.find(flank);
++            if (iter != hash_index_.end()) {
++              kmer_exist[cur_pos] = 1;
++              uint64_t ext_seq = iter->aux.ext_seq;
++              unsigned ext_len = iter->aux.ext_len;
++              float mul = iter->aux.mul;
++              kmer_mul[cur_pos] = mul;
++
++              for (unsigned j = 0; j < ext_len && cur_pos + k_ + 1 + j < length;
++                   ++j, ++next_pos) {
++                if (seq_view.base_at(cur_pos + k_ + 1 + j) ==
++                    ((ext_seq >> j * 2u) & 3u)) {
++                  kmer_exist[cur_pos + j + 1] = 1;
++                  kmer_mul[cur_pos + j + 1] = mul;
++                } else {
++                  break;
++                }
+               }
+             }
+           }
+-          if ((iter = hash_index_.find(rflank)) != hash_index_.end()) {
+-            uint64_t ext_seq = iter->aux.ext_seq;
+-            unsigned ext_len = iter->aux.ext_len;
+-            float mul = iter->aux.mul;
+-            kmer_mul[cur_pos] =
+-                kmer_exist[cur_pos] ? (kmer_mul[cur_pos] + mul) / 2 : mul;
+-            kmer_exist[cur_pos] = true;
+-
+-            for (unsigned j = 0; j < ext_len && cur_pos >= j + 1; ++j) {
+-              if ((3u ^ seq_view.base_at(cur_pos - 1 - j)) ==
+-                  ((ext_seq >> j * 2u) & 3u)) {
+-                kmer_mul[cur_pos - 1 - j] =
+-                    kmer_exist[cur_pos - 1 - j]
+-                        ? (kmer_mul[cur_pos - 1 - j] + mul) / 2
+-                        : mul;
+-                kmer_exist[cur_pos - 1 - j] = true;
+-              } else {
+-                break;
++          uint64_t hr = hasher(rflank);
++          uint64_t bmr = (1ULL << (hr & 63)) | (1ULL << ((hr >> 6) & 63));
++          if ((bloom_[(hr >> 12) & bloom_mask_] & bmr) == bmr) {
++            auto iter = hash_index_.find(rflank);
++            if (iter != hash_index_.end()) {
++              uint64_t ext_seq = iter->aux.ext_seq;
++              unsigned ext_len = iter->aux.ext_len;
++              float mul = iter->aux.mul;
++              kmer_mul[cur_pos] =
++                  kmer_exist[cur_pos] ? (kmer_mul[cur_pos] + mul) / 2 : mul;
++              kmer_exist[cur_pos] = 1;
++
++              for (unsigned j = 0; j < ext_len && cur_pos >= j + 1; ++j) {
++                if ((3u ^ seq_view.base_at(cur_pos - 1 - j)) ==
++                    ((ext_seq >> j * 2u) & 3u)) {
++                  kmer_mul[cur_pos - 1 - j] =
++                      kmer_exist[cur_pos - 1 - j]
++                          ? (kmer_mul[cur_pos - 1 - j] + mul) / 2
++                          : mul;
++                  kmer_exist[cur_pos - 1 - j] = 1;
++                } else {
++                  break;
++                }
+               }
+             }
+           }
+@@ -216,6 +254,9 @@ class ContigFlankIndex {
+ 
+  private:
+   HashSet hash_index_;
++  mutable std::vector<uint64_t> bloom_;
++  mutable uint64_t bloom_mask_{0};
++  mutable bool bloom_built_{false};
+   unsigned k_{};
+   unsigned step_{};
+ };
+diff --git a/src/kmlib/kmrns.h b/src/kmlib/kmrns.h
+index 9f2e9dd..61b1a47 100644
+--- a/src/kmlib/kmrns.h
++++ b/src/kmlib/kmrns.h
+@@ -8,7 +8,9 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#if defined(__x86_64__) || defined(_M_X64)
+ #include <x86intrin.h>
++#endif
+ #include <vector>
+ 
+ namespace kmlib {
+@@ -76,9 +78,31 @@ inline unsigned Ctz(T val) {
+ template <typename Tx, typename Ty>
+ inline Tx Pdep(Tx x, Ty y) {
+   CHECK_TYPE(Tx);
++#if defined(__BMI2__) && defined(USE_BMI2)
+   return sizeof(Tx) <= sizeof(U)
+              ? _pdep_u32(x, y)
+              : sizeof(Tx) <= sizeof(ULL) ? _pdep_u64(x, y) : 0;
++#else
++  (void)x;
++  (void)y;
++  return 0;
++#endif
++}
++
++inline unsigned Select64Branchless(uint64_t x, unsigned k) {
++  unsigned pos = 0;
++  unsigned pop = __builtin_popcount(static_cast<uint32_t>(x));
++  if (k >= pop) { k -= pop; x >>= 32; pos += 32; }
++  pop = __builtin_popcount(static_cast<uint32_t>(x) & 0xFFFFU);
++  if (k >= pop) { k -= pop; x >>= 16; pos += 16; }
++  pop = __builtin_popcount(static_cast<uint32_t>(x) & 0xFFU);
++  if (k >= pop) { k -= pop; x >>= 8; pos += 8; }
++  pop = __builtin_popcount(static_cast<uint32_t>(x) & 0xFU);
++  if (k >= pop) { k -= pop; x >>= 4; pos += 4; }
++  pop = __builtin_popcount(static_cast<uint32_t>(x) & 0x3U);
++  if (k >= pop) { k -= pop; x >>= 2; pos += 2; }
++  if (k >= (x & 1U)) { pos += 1; }
++  return pos;
+ }
+ 
+ #undef CHECK_TYPE
+@@ -264,13 +288,9 @@ class RankAndSelect {
+     return internal::Ctz(internal::Pdep(word_type(1) << (num_c - 1), x)) /
+            kBitsPerBase;
+ #else
+-    unsigned trailing_zeros = 0;
+-    while (num_c > 0) {
+-      trailing_zeros = internal::Ctz(x);
+-      x ^= TWord{1} << trailing_zeros;
+-      --num_c;
+-    }
+-    return trailing_zeros / kBitsPerBase;
++    return internal::Select64Branchless(static_cast<uint64_t>(x),
++                                        static_cast<unsigned>(num_c - 1)) /
++           kBitsPerBase;
+ #endif
+   }
+ 
+diff --git a/src/localasm/hash_mapper.cpp b/src/localasm/hash_mapper.cpp
+index ec17c2f..636e91b 100644
+--- a/src/localasm/hash_mapper.cpp
++++ b/src/localasm/hash_mapper.cpp
+@@ -3,11 +3,35 @@
+ //
+ 
+ #include "hash_mapper.h"
++#include <omp.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <memory>
+ #include "sequence/io/contig/contig_reader.h"
+ #include "utils/utils.h"
+ 
+ namespace {
+ 
++inline uint64_t Mix64(uint64_t x) {
++  x ^= x >> 33;
++  x *= 0xff51afd7ed558ccdULL;
++  x ^= x >> 33;
++  x *= 0xc4ceb9fe1a85ec53ULL;
++  x ^= x >> 33;
++  return x;
++}
++
++inline uint64_t PackKmer64(const HashMapper::TKmer &km) {
++  return (static_cast<uint64_t>(km.data()[0]) << 32) | km.data()[1];
++}
++
++inline size_t NextPow2(size_t x) {
++  size_t p = 1;
++  while (p < x) p <<= 1;
++  return p;
++}
++
+ inline uint64_t EncodeContigOffset(uint32_t contig_id, uint32_t contig_offset,
+                                    uint8_t strand) {
+   return (uint64_t(contig_id) << 32) | (contig_offset << 1) | strand;
+@@ -74,30 +98,91 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
+         (refseq_.GetSeqView(i).length() - seed_kmer_size + sparsity) / sparsity;
+   }
+ 
+-  index_.reserve(n_kmers);
+-  SpinLock mapper_lock;
+-
+-#pragma omp parallel for
+-  for (size_t i = 0; i < sz; ++i) {
++  // Lock-free 2-pass sharded parallel hash table + SLC-resident Bloom filter
++  int max_t = omp_get_max_threads();
++  std::vector<std::vector<std::vector<Slot>>> local_shards(max_t);
++  size_t est_per_shard = n_kmers / (static_cast<size_t>(max_t) * kNumShards) + 16;
++
++#pragma omp parallel
++  {
++    int tid = omp_get_thread_num();
++    auto &my_shards = local_shards[tid];
++    my_shards.resize(kNumShards);
++    for (unsigned s = 0; s < kNumShards; ++s) {
++      my_shards[s].reserve(est_per_shard);
++    }
+     TKmer key;
+-    auto contig_view = refseq_.GetSeqView(i);
+-    for (int j = 0, len = contig_view.length(); j + seed_kmer_size <= len;
+-         j += sparsity) {
+-      auto ptr_and_offset = contig_view.raw_address(j);
+-      key.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
+-                      seed_kmer_size);
+-      auto kmer = key.unique_format(seed_kmer_size);
+-      auto offset = EncodeContigOffset(contig_view.id(), j, key != kmer);
+-      std::lock_guard<SpinLock> lk(mapper_lock);
+-      auto res = index_.emplace(kmer, offset);
+-      if (!res.second) {
+-        res.first->second |= 1ULL << 63;
++#pragma omp for schedule(dynamic, 64)
++    for (size_t i = 0; i < sz; ++i) {
++      auto contig_view = refseq_.GetSeqView(i);
++      uint32_t cid = contig_view.id();
++      for (int j = 0, len = contig_view.length(); j + seed_kmer_size <= len;
++           j += sparsity) {
++        auto ptr_and_offset = contig_view.raw_address(j);
++        key.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
++                        seed_kmer_size);
++        auto kmer = key.unique_format(seed_kmer_size);
++        uint64_t canon = PackKmer64(kmer);
++        uint64_t offset = EncodeContigOffset(cid, j, key != kmer);
++        uint64_t h = Mix64(canon);
++        my_shards[h >> 56].push_back({canon, offset});
+       }
+     }
+   }
+ 
++  // Single contiguous SLC-resident Bloom filter (~16 bits/key, 2 bits/word)
++  // Partitioned cleanly across the 256 shards so Pass 2 writes disjoint slices!
++  size_t bloom_words_per_shard =
++      NextPow2(std::max<size_t>(64, (n_kmers / 4) / kNumShards));
++  size_t total_bloom_words = bloom_words_per_shard * kNumShards;
++  global_bloom_.assign(total_bloom_words, 0ULL);
++  global_bloom_mask_ = bloom_words_per_shard - 1;
++  const unsigned bloom_shard_shift = __builtin_ctzll(bloom_words_per_shard);
++
++  size_t total_unique = 0;
++#pragma omp parallel for schedule(dynamic, 4) reduction(+ : total_unique)
++  for (unsigned s = 0; s < kNumShards; ++s) {
++    size_t cnt = 0;
++    for (int t = 0; t < max_t; ++t) {
++      cnt += local_shards[t][s].size();
++    }
++    Shard &sh = shards_[s];
++    size_t cap = NextPow2(std::max<size_t>(16, cnt * 2));
++    sh.slots.assign(cap, Slot{kEmptyKey, 0});
++    sh.slot_mask = cap - 1;
++    uint64_t *sh_bloom = global_bloom_.data() + (static_cast<size_t>(s) << bloom_shard_shift);
++
++    size_t uniq = 0;
++    for (int t = 0; t < max_t; ++t) {
++      const auto &vec = local_shards[t][s];
++      for (const auto &item : vec) {
++        uint64_t h = Mix64(item.key);
++        size_t idx = (h >> 12) & sh.slot_mask;
++        while (true) {
++          Slot &sl = sh.slots[idx];
++          if (sl.key == kEmptyKey) {
++            sl.key = item.key;
++            sl.val = item.val;
++            ++uniq;
++            uint64_t bmask = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));
++            sh_bloom[(h >> 12) & global_bloom_mask_] |= bmask;
++            break;
++          } else if (sl.key == item.key) {
++            sl.val |= (1ULL << 63);
++            break;
++          }
++          idx = (idx + 1) & sh.slot_mask;
++        }
++      }
++      local_shards[t][s].clear();
++      local_shards[t][s].shrink_to_fit();
++    }
++    total_unique += uniq;
++  }
++
++  index_size_ = total_unique;
+   xinfo("Number of contigs: {}, index size: {}\n", refseq_.seq_count(),
+-        index_.size());
++        index_size_);
+ }
+ 
+ int32_t HashMapper::Match(const SeqPackage::SeqView &seq_view, int query_from,
+@@ -137,7 +222,7 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
+   bad_record.valid = false;
+ 
+   int len = seq_view.length();
+-  if (len < seed_kmer_size_ || len < 50)
++  if (len < seed_kmer_size_ || len < 50 || index_size_ == 0)
+     return bad_record;  // too short reads not reliable
+ 
+   // small vector optimization
+@@ -151,24 +236,61 @@ MappingRecord HashMapper::TryMap(const SeqPackage::SeqView &seq_view) const {
+   TKmer kmer_r = kmer_f;
+   kmer_r.ReverseComplement(seed_kmer_size_);
+ 
++  uint64_t kf = PackKmer64(kmer_f);
++  uint64_t kr = PackKmer64(kmer_r);
++  const unsigned shift_bot = (32u - static_cast<unsigned>(seed_kmer_size_)) * 2u;
++  const uint64_t kmer_mask = (~0ULL) << shift_bot;
++  const uint64_t *bloom_ptr = global_bloom_.data();
++  const uint64_t b_mask = global_bloom_mask_;
++  const unsigned b_shard_shift = __builtin_ctzll(b_mask + 1);
++
++  const uint32_t *raw_w = ptr_and_offset.first;
++  const unsigned raw_off = ptr_and_offset.second;
++
+   for (int i = seed_kmer_size_ - 1; i < len; ++i) {
+     if (i >= seed_kmer_size_) {
+-      uint8_t ch = seq_view.base_at(i);
+-      kmer_f.ShiftAppend(ch, seed_kmer_size_);
+-      kmer_r.ShiftPreappend(3 - ch, seed_kmer_size_);
++      unsigned pos = raw_off + static_cast<unsigned>(i);
++      uint8_t ch = (raw_w[pos >> 4] >> ((15u - (pos & 15u)) << 1)) & 3u;
++      kf = (kf << 2) | (static_cast<uint64_t>(ch) << shift_bot);
++      kr = ((kr >> 2) | (static_cast<uint64_t>(3u - ch) << 62)) & kmer_mask;
+     }
+ 
+-    uint8_t query_strand = kmer_f.cmp(kmer_r, seed_kmer_size_) <= 0 ? 0 : 1;
++    uint8_t query_strand = (kf <= kr) ? 0 : 1;
++    uint64_t canon = query_strand == 0 ? kf : kr;
++    uint64_t h = Mix64(canon);
++    uint32_t s = static_cast<uint32_t>(h >> 56);
+ 
+-    auto iter = index_.find(query_strand == 0 ? kmer_f : kmer_r);
++    uint64_t bmask = (1ULL << (h & 63)) | (1ULL << ((h >> 6) & 63));
++    size_t bidx = (static_cast<size_t>(s) << b_shard_shift) | ((h >> 12) & b_mask);
++    if ((bloom_ptr[bidx] & bmask) != bmask) {
++      continue;
++    }
++
++    const Shard &sh = shards_[s];
++
++    size_t idx = (h >> 12) & sh.slot_mask;
++    uint64_t val = 0;
++    bool found = false;
++    while (true) {
++      const Slot &sl = sh.slots[idx];
++      if (sl.key == canon) {
++        val = sl.val;
++        found = true;
++        break;
++      }
++      if (sl.key == kEmptyKey) {
++        break;
++      }
++      idx = (idx + 1) & sh.slot_mask;
++    }
+ 
+-    if (iter == index_.end() || (iter->second >> 63) != 0) {
++    if (!found || (val >> 63) != 0) {
+       continue;
+     }
+ 
+     uint32_t contig_id, contig_offset;
+     uint8_t contig_strand;
+-    DecodeContigOffset(iter->second, contig_id, contig_offset, contig_strand);
++    DecodeContigOffset(val, contig_id, contig_offset, contig_strand);
+ 
+     auto contig_view = refseq_.GetSeqView(contig_id);
+     assert(contig_offset < contig_view.length());
+diff --git a/src/localasm/hash_mapper.h b/src/localasm/hash_mapper.h
+index 0a98691..7ab4d39 100644
+--- a/src/localasm/hash_mapper.h
++++ b/src/localasm/hash_mapper.h
+@@ -6,8 +6,8 @@
+ #define MEGAHIT_LOCALASM_HASH_MAPPER_H
+ 
+ #include <cstdint>
++#include <vector>
+ 
+-#include "parallel_hashmap/phmap.h"
+ #include "sequence/kmer_plus.h"
+ #include "sequence/sequence_package.h"
+ 
+@@ -43,7 +43,18 @@ struct MappingRecord {
+ class HashMapper {
+  public:
+   using TKmer = Kmer<2, uint32_t>;
+-  using TMapper = phmap::flat_hash_map<TKmer, uint64_t, KmerHash>;
++  static constexpr uint64_t kEmptyKey = ~0ULL;
++  static constexpr unsigned kNumShards = 256;
++
++  struct Slot {
++    uint64_t key;
++    uint64_t val;
++  };
++
++  struct Shard {
++    std::vector<Slot> slots;
++    uint64_t slot_mask{0};
++  };
+ 
+   void LoadAndBuild(const std::string &contig_file, int32_t min_len,
+                     int32_t seed_kmer_size, int32_t sparsity);
+@@ -53,7 +64,7 @@ class HashMapper {
+     similarity_ = similarity;
+   }
+ 
+-  MappingRecord TryMap(const SeqPackage ::SeqView &seq_view) const;
++  MappingRecord TryMap(const SeqPackage::SeqView &seq_view) const;
+ 
+   const SeqPackage &refseq() const { return refseq_; }
+ 
+@@ -63,7 +74,10 @@ class HashMapper {
+                 bool strand) const;
+ 
+  private:
+-  TMapper index_;
++  Shard shards_[kNumShards];
++  std::vector<uint64_t> global_bloom_;
++  uint64_t global_bloom_mask_{0};
++  size_t index_size_{0};
+   SeqPackage refseq_;
+ 
+   int32_t seed_kmer_size_{31};
+diff --git a/src/localasm/local_assemble.cpp b/src/localasm/local_assemble.cpp
+index 8421486..9b156cb 100644
+--- a/src/localasm/local_assemble.cpp
++++ b/src/localasm/local_assemble.cpp
+@@ -28,9 +28,9 @@ using TInsertSize = std::pair<double, double>;
+ void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
+                 std::deque<Sequence> &out_contigs,
+                 std::deque<ContigInfo> &out_contig_infos, uint32_t mink,
+-                uint32_t maxk, uint32_t step, ContigGraph &contig_graph) {
++                uint32_t maxk, uint32_t step, ContigGraph &contig_graph,
++                HashGraph &hash_graph) {
+   int local_range = contig_end.size();
+-  HashGraph hash_graph;
+   out_contigs.clear();
+   out_contig_infos.clear();
+ 
+@@ -48,8 +48,7 @@ void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
+     for (auto &read : reads) {
+       if (read.size() < kmer_size) continue;
+ 
+-      const Sequence seq(read);
+-      hash_graph.InsertKmers(seq);
++      hash_graph.InsertKmers(read);
+     }
+ 
+     auto histgram = hash_graph.coverage_histgram();
+@@ -81,8 +80,11 @@ void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
+ }
+ 
+ std::vector<TInsertSize> EstimateInsertSize(
+-    const HashMapper &mapper, const SequenceLibCollection &lib_collection) {
++    const HashMapper &mapper, const SequenceLibCollection &lib_collection,
++    std::vector<std::vector<MappingRecord>> *cached_maps) {
+   std::vector<TInsertSize> insert_sizes(lib_collection.size());
++  cached_maps->resize(lib_collection.size());
++  int max_t = omp_get_max_threads();
+   for (unsigned lib_id = 0; lib_id < lib_collection.size(); ++lib_id) {
+     auto lib = lib_collection.GetLib(lib_id);
+ 
+@@ -90,41 +92,56 @@ std::vector<TInsertSize> EstimateInsertSize(
+       continue;
+     }
+ 
+-    Histgram<int> insert_hist;
++    Histgram<int, NullMutex> insert_hist;
+     const size_t min_hist_size_for_estimation = 1u << 18;
+     size_t processed_reads = 0;
++    auto &cache = (*cached_maps)[lib_id];
+ 
+     while (insert_hist.size() < min_hist_size_for_estimation &&
+            processed_reads < lib.seq_count()) {
+       size_t start_read_id = processed_reads;
+       processed_reads = std::min(min_hist_size_for_estimation + start_read_id,
+                                  lib.seq_count());
+-
+-#pragma omp parallel for
+-      for (size_t i = start_read_id; i < processed_reads; i += 2) {
+-        auto seq1 = lib.GetSequenceView(i);
+-        auto seq2 = lib.GetSequenceView(i + 1);
+-        auto rec1 = mapper.TryMap(seq1);
+-        auto rec2 = mapper.TryMap(seq2);
+-        if (rec1.valid && rec2.valid) {
+-          if (rec1.contig_id == rec2.contig_id && rec1.strand != rec2.strand) {
+-            int insert_size;
+-
+-            if (rec1.strand == 0) {
+-              insert_size = rec2.contig_to + seq2.length() - rec2.query_to -
+-                            (rec1.contig_from - rec1.query_from);
+-            } else {
+-              insert_size = rec1.contig_to + seq1.length() - rec1.query_to -
+-                            (rec2.contig_from - rec2.query_from);
+-            }
+-
+-            if (insert_size >= (int)seq1.length() &&
+-                insert_size >= (int)seq2.length()) {
+-              insert_hist.insert(insert_size);
++      cache.resize(processed_reads);
++      std::vector<std::vector<int>> local_inserts(max_t);
++
++#pragma omp parallel
++      {
++        int tid = omp_get_thread_num();
++        auto &li = local_inserts[tid];
++#pragma omp for schedule(static)
++        for (size_t i = start_read_id; i < processed_reads; i += 2) {
++          auto seq1 = lib.GetSequenceView(i);
++          auto seq2 = lib.GetSequenceView(i + 1);
++          auto rec1 = mapper.TryMap(seq1);
++          auto rec2 = mapper.TryMap(seq2);
++          cache[i] = rec1;
++          cache[i + 1] = rec2;
++          if (rec1.valid && rec2.valid) {
++            if (rec1.contig_id == rec2.contig_id && rec1.strand != rec2.strand) {
++              int insert_size;
++
++              if (rec1.strand == 0) {
++                insert_size = rec2.contig_to + seq2.length() - rec2.query_to -
++                              (rec1.contig_from - rec1.query_from);
++              } else {
++                insert_size = rec1.contig_to + seq1.length() - rec1.query_to -
++                              (rec2.contig_from - rec2.query_from);
++              }
++
++              if (insert_size >= (int)seq1.length() &&
++                  insert_size >= (int)seq2.length()) {
++                li.push_back(insert_size);
++              }
+             }
+           }
+         }
+       }
++      for (int t = 0; t < max_t; ++t) {
++        for (int isz : local_inserts[t]) {
++          insert_hist.insert(isz);
++        }
++      }
+     }
+ 
+     insert_hist.Trim(0.01);
+@@ -166,11 +183,14 @@ int32_t GetMaxLocalRange(const SequenceLibCollection &lib_collection,
+ void MapToContigs(const HashMapper &mapper,
+                   const SequenceLibCollection &lib_collection,
+                   const std::vector<TInsertSize> &insert_sizes,
++                  const std::vector<std::vector<MappingRecord>> &cached_maps,
+                   MappingResultCollector *collector) {
+   for (unsigned lib_id = 0; lib_id < lib_collection.size(); ++lib_id) {
+     auto &lib = lib_collection.GetLib(lib_id);
+     int32_t local_range = LocalRange(lib, insert_sizes[lib_id]);
+     bool is_paired = lib.IsPaired();
++    const auto &cache = cached_maps[lib_id];
++    size_t cached_n = cache.size();
+ 
+     size_t num_added = 0, num_mapped = 0;
+ 
+@@ -179,8 +199,8 @@ void MapToContigs(const HashMapper &mapper,
+       for (size_t i = 0; i < lib.seq_count(); i += 2) {
+         auto seq1 = lib.GetSequenceView(i);
+         auto seq2 = lib.GetSequenceView(i + 1);
+-        auto rec1 = mapper.TryMap(seq1);
+-        auto rec2 = mapper.TryMap(seq2);
++        auto rec1 = (i + 1 < cached_n) ? cache[i] : mapper.TryMap(seq1);
++        auto rec2 = (i + 1 < cached_n) ? cache[i + 1] : mapper.TryMap(seq2);
+ 
+         if (rec1.valid) {
+           ++num_mapped;
+@@ -231,70 +251,71 @@ void AssembleAndOutput(const HashMapper &mapper, const SeqPackage &read_pkg,
+       local_range / read_pkg.max_length(): 1;
+   xinfo("Minimum number of reads to do local assembly: {}\n", min_num_reads);
+ 
+-  Sequence seq, contig_end;
+-  ContigGraph contig_graph;
+-  std::deque<Sequence> reads;
+-  std::deque<Sequence> out_contigs;
+-  std::deque<ContigInfo> out_contig_infos;
+-
+   ContigWriter local_contig_writer(output_file);
+ 
+-#pragma omp parallel for private(contig_graph, seq, contig_end, reads, \
+-                                 out_contigs, out_contig_infos)        \
+-    schedule(dynamic)
+-  for (uint64_t cid = 0; cid < mapper.refseq().seq_count(); ++cid) {
+-    auto contig_view = mapper.refseq().GetSeqView(cid);
+-    int cl = contig_view.length();
+-
+-    for (uint8_t strand = 0; strand < 2; ++strand) {
+-      auto &mapping_rslts = result_collector.GetMappingResults(cid, strand);
+-      if (mapping_rslts.size() <= min_num_reads) {
+-        continue;
+-      }
++#pragma omp parallel
++  {
++    Sequence seq, contig_end;
++    ContigGraph contig_graph;
++    HashGraph hash_graph;
++    std::deque<Sequence> reads;
++    std::deque<Sequence> out_contigs;
++    std::deque<ContigInfo> out_contig_infos;
++#pragma omp for schedule(dynamic)
++    for (uint64_t cid = 0; cid < mapper.refseq().seq_count(); ++cid) {
++      auto contig_view = mapper.refseq().GetSeqView(cid);
++      int cl = contig_view.length();
++
++      for (uint8_t strand = 0; strand < 2; ++strand) {
++        auto &mapping_rslts = result_collector.GetMappingResults(cid, strand);
++        if (mapping_rslts.size() <= min_num_reads) {
++          continue;
++        }
+ 
+-      // collect local reads, convert them into Sequence
+-      reads.clear();
+-      uint64_t last_mapping_pos = -1;
+-      int pos_count = 0;
++        // collect local reads, convert them into Sequence
++        reads.clear();
++        uint64_t last_mapping_pos = -1;
++        int pos_count = 0;
+ 
+-      for (const auto &encoded_rslt : mapping_rslts) {
+-        uint64_t pos = MappingResultCollector::GetContigAbsPos(encoded_rslt);
+-        pos_count = pos == last_mapping_pos ? pos_count + 1 : 1;
+-        last_mapping_pos = pos;
++        for (const auto &encoded_rslt : mapping_rslts) {
++          uint64_t pos = MappingResultCollector::GetContigAbsPos(encoded_rslt);
++          pos_count = pos == last_mapping_pos ? pos_count + 1 : 1;
++          last_mapping_pos = pos;
+ 
+-        if (pos_count <= 3) {
+-          seq.clear();
+-          auto read_view = read_pkg.GetSeqView(
+-              MappingResultCollector::GetReadId(encoded_rslt));
++          if (pos_count <= 3) {
++            seq.clear();
++            auto read_view = read_pkg.GetSeqView(
++                MappingResultCollector::GetReadId(encoded_rslt));
+ 
+-          for (unsigned ri = 0, rsz = read_view.length(); ri < rsz; ++ri) {
+-            seq.Append(read_view.base_at(ri));
++            for (unsigned ri = 0, rsz = read_view.length(); ri < rsz; ++ri) {
++              seq.Append(read_view.base_at(ri));
++            }
++            reads.push_back(seq);
+           }
+-          reads.push_back(seq);
+         }
+-      }
+ 
+-      contig_end.clear();
++        contig_end.clear();
+ 
+-      if (strand == 0) {
+-        for (int j = 0, e = std::min(local_range, cl); j < e; ++j) {
+-          contig_end.Append(contig_view.base_at(j));
+-        }
+-      } else {
+-        for (int j = std::max(0, cl - local_range); j < cl; ++j) {
+-          contig_end.Append(contig_view.base_at(j));
++        if (strand == 0) {
++          for (int j = 0, e = std::min(local_range, cl); j < e; ++j) {
++            contig_end.Append(contig_view.base_at(j));
++          }
++        } else {
++          for (int j = std::max(0, cl - local_range); j < cl; ++j) {
++            contig_end.Append(contig_view.base_at(j));
++          }
+         }
+-      }
+ 
+-      out_contigs.clear();
+-      LaunchIDBA(reads, contig_end, out_contigs, out_contig_infos, opt.kmin,
+-                 opt.kmax, opt.step, contig_graph);
++        out_contigs.clear();
++        LaunchIDBA(reads, contig_end, out_contigs, out_contig_infos, opt.kmin,
++                   opt.kmax, opt.step, contig_graph, hash_graph);
+ 
+-      for (uint64_t j = 0; j < out_contigs.size(); ++j) {
+-        if (out_contigs[j].size() > opt.min_contig_len &&
+-            out_contigs[j].size() > opt.kmax) {
+-          auto str = out_contigs[j].str();
+-          local_contig_writer.WriteLocalContig(str, cid, strand, j);
++        for (uint64_t j = 0; j < out_contigs.size(); ++j) {
++          if (out_contigs[j].size() > opt.min_contig_len &&
++              out_contigs[j].size() > opt.kmax) {
++            auto str = out_contigs[j].str();
++            local_contig_writer.WriteLocalContig(str, cid, strand, j);
++          }
+         }
+       }
+     }
+@@ -325,7 +346,8 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
+ 
+   timer.reset();
+   timer.start();
+-  auto insert_sizes = EstimateInsertSize(mapper, lib_collection);
++  std::vector<std::vector<MappingRecord>> cached_maps;
++  auto insert_sizes = EstimateInsertSize(mapper, lib_collection, &cached_maps);
+   timer.stop();
+   xinfo("Insert size estimation time elapsed: {}\n", timer.elapsed());
+ 
+@@ -333,7 +355,9 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
+   timer.start();
+ 
+   MappingResultCollector collector(mapper.refseq().seq_count());
+-  MapToContigs(mapper, lib_collection, insert_sizes, &collector);
++  MapToContigs(mapper, lib_collection, insert_sizes, cached_maps, &collector);
++  cached_maps.clear();
++  cached_maps.shrink_to_fit();
+   timer.stop();
+   xinfo("Mapping time elapsed: {}\n", timer.elapsed());
+ 
+diff --git a/src/localasm/mapping_result_collector.h b/src/localasm/mapping_result_collector.h
+index a886ae3..027e31b 100644
+--- a/src/localasm/mapping_result_collector.h
++++ b/src/localasm/mapping_result_collector.h
+@@ -64,8 +64,8 @@ class MappingResultCollector {
+     return ret;
+   }
+ 
+-  const std::deque<uint64_t> &GetMappingResults(int64_t contig_id,
+-                                                uint8_t strand) {
++  const std::vector<uint64_t> &GetMappingResults(int64_t contig_id,
++                                                 uint8_t strand) {
+     auto &results = strand == 0 ? fwd_mappings_ : bwd_mappings_;
+     auto &ret = results[contig_id];
+     std::sort(ret.begin(), ret.end());
+@@ -94,8 +94,8 @@ class MappingResultCollector {
+     return ret;
+   }
+ 
+-  std::vector<std::deque<uint64_t>> fwd_mappings_;
+-  std::vector<std::deque<uint64_t>> bwd_mappings_;
++  std::vector<std::vector<uint64_t>> fwd_mappings_;
++  std::vector<std::vector<uint64_t>> bwd_mappings_;
+   AtomicBitVector locks_;
+ };
+ 
+diff --git a/src/main_assemble.cpp b/src/main_assemble.cpp
+index de27cac..045244c 100644
+--- a/src/main_assemble.cpp
++++ b/src/main_assemble.cpp
+@@ -123,6 +123,13 @@ int main_assemble(int argc, char **argv) {
+   SDBG dbg;
+   SimpleTimer timer;
+ 
++  // set cpu threads BEFORE loading so SDBG LF-cache build is multi-threaded
++  if (opt.num_cpu_threads == 0) {
++    opt.num_cpu_threads = omp_get_max_threads();
++  }
++  omp_set_num_threads(opt.num_cpu_threads);
++  xinfo("Number of CPU threads: {}\n", opt.num_cpu_threads);
++
+   // graph loading
+   timer.reset();
+   timer.start();
+@@ -132,13 +139,6 @@ int main_assemble(int argc, char **argv) {
+   xinfoc("Done. Time elapsed: {}\n", timer.elapsed());
+   xinfo("Number of Edges: {}; K value: {}\n", dbg.size(), dbg.k());
+ 
+-  // set cpu threads
+-  if (opt.num_cpu_threads == 0) {
+-    opt.num_cpu_threads = omp_get_max_threads();
+-  }
+-  omp_set_num_threads(opt.num_cpu_threads);
+-  xinfo("Number of CPU threads: {}\n", opt.num_cpu_threads);
+-
+   // set tip len
+   if (opt.max_tip_len == -1) {
+     opt.max_tip_len = dbg.k() * 2;
+diff --git a/src/megahit b/src/megahit
+index eb56a29..d51a54c 100755
+--- a/src/megahit
++++ b/src/megahit
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env python
++#!/usr/bin/env python3
+ 
+ # -------------------------------------------------------------------------
+ # MEGAHIT
+@@ -626,6 +626,7 @@ def cpu_dispatch():
+                 opt.has_popcnt = True
+                 logger.info('Using megahit_core with POPCNT support')
+             else:
++                opt.has_popcnt = False
+                 logger.info('Using megahit_core without POPCNT and BMI2 support, '
+                         'because the features not detected by CPUID ')
+ 
+diff --git a/src/sdbg/sdbg.h b/src/sdbg/sdbg.h
+index c194324..782cc72 100644
+--- a/src/sdbg/sdbg.h
++++ b/src/sdbg/sdbg.h
+@@ -11,6 +11,7 @@
+ #include <cassert>
+ #include <iostream>
+ #include <vector>
++#include <omp.h>
+ #include "kmlib/kmbitvector.h"
+ #include "kmlib/kmrns.h"
+ 
+@@ -23,14 +24,30 @@ class SDBG {
+   SDBG() = default;
+   ~SDBG() = default;
+ 
++  static inline int64_t NextOneInLast(const uint64_t *last_words, uint64_t N,
++                                      int64_t after_pos) {
++    uint64_t pos = static_cast<uint64_t>(after_pos + 1);
++    if (pos >= N) return static_cast<int64_t>(N);
++    uint64_t wi = pos >> 6;
++    uint64_t w = last_words[wi] >> (pos & 63);
++    if (w) {
++      return static_cast<int64_t>(pos + __builtin_ctzll(w));
++    }
++    uint64_t n_words = (N + 63) >> 6;
++    while (++wi < n_words) {
++      w = last_words[wi];
++      if (w) {
++        return static_cast<int64_t>((wi << 6) + __builtin_ctzll(w));
++      }
++    }
++    return static_cast<int64_t>(N);
++  }
++
+   void LoadFromFile(const char *dbg_name) {
+     LoadSdbgRawContent(&content_, dbg_name);
+     k_ = content_.meta.k();
+-    rs_is_tip_.from_packed_array(content_.tip.data(),
+-                                 content_.meta.item_count());
+-    rs_w_.from_packed_array(content_.w.data(), content_.meta.item_count());
+-    rs_last_.from_packed_array(content_.last.data(),
+-                               content_.meta.item_count());
++    uint64_t N = content_.meta.item_count();
++    rs_is_tip_.from_packed_array(content_.tip.data(), N);
+     invalid_ = kmlib::AtomicBitVector<uint64_t>(
+         content_.tip.data(), content_.tip.data() + content_.tip.word_count());
+     prefix_look_up_.resize(content_.meta.bucket_count());
+@@ -49,17 +66,201 @@ class SDBG {
+       f_[i] += f_[i - 1];
+     }
+ 
++    // Direct O(1) BOSS LF-mapping cache for graphs < 2^32 - 2 edges (~8B/edge).
++    // Mathematically 100% identical to RankAndSelect Forward/Backward.
++    use_direct_lf_ = (N > 0 && N < 0xFFFFFFFEULL && f_[1] == 0);
++    if (use_direct_lf_) {
++      BuildDirectLF(N);
++    } else {
++      rs_w_.from_packed_array(content_.w.data(), N);
++      rs_last_.from_packed_array(content_.last.data(), N);
++      for (unsigned i = 1; i < kAlphabetSize + 2; ++i) {
++        rank_f_[i] = rs_last_.rank(f_[i] - 1);
++      }
++#pragma omp parallel for
++      for (uint64_t i = 0; i < N; ++i) {
++        if (GetW(i) == 0) {
++          SetInvalidEdge(i);
++        }
++      }
++    }
++  }
++
++ private:
++  void BuildDirectLF(uint64_t N) {
++    fwd_.resize(N);
++    bwd_.resize(N);
++    const uint64_t *w_data = content_.w.data();
++    const uint64_t *last_data = content_.last.data();
++
++    const unsigned n_chunks = 64;
++    uint64_t chunk_bounds[n_chunks + 1];
++    uint64_t step = ((N + n_chunks - 1) / n_chunks + 63) & ~63ULL;
++    if (step == 0) step = 64;
++    chunk_bounds[0] = 0;
++    for (unsigned c = 1; c <= n_chunks; ++c) {
++      uint64_t b = c * step;
++      chunk_bounds[c] = b < N ? b : N;
++    }
++    chunk_bounds[n_chunks] = N;
++
++    uint64_t xor_masks[5];
++    for (unsigned a = 1; a <= 4; ++a) {
++      uint64_t m = 0;
++      for (unsigned j = 0; j < 16; ++j) m |= uint64_t(a) << (j * 4);
++      xor_masks[a] = ~m;
++    }
++
++    int64_t w_cnt[n_chunks][5] = {};
++    int64_t last_cnt[n_chunks] = {};
++
++    // Pass 1: count W==1..4 and last==1 per 64-edge-aligned chunk
++#pragma omp parallel for schedule(static)
++    for (unsigned c = 0; c < n_chunks; ++c) {
++      uint64_t s = chunk_bounds[c];
++      uint64_t e = chunk_bounds[c + 1];
++      if (s >= e) continue;
++
++      int64_t lc1 = 0, lc2 = 0, lc3 = 0, lc4 = 0;
++      uint64_t full_e = e & ~15ULL;
++      for (uint64_t wi = s >> 4; wi < (full_e >> 4); ++wi) {
++        uint64_t word = w_data[wi];
++        uint64_t x1 = word ^ xor_masks[1]; x1 &= x1 >> 2; x1 &= x1 >> 1;
++        lc1 += __builtin_popcountll(x1 & 0x1111111111111111ULL);
++        uint64_t x2 = word ^ xor_masks[2]; x2 &= x2 >> 2; x2 &= x2 >> 1;
++        lc2 += __builtin_popcountll(x2 & 0x1111111111111111ULL);
++        uint64_t x3 = word ^ xor_masks[3]; x3 &= x3 >> 2; x3 &= x3 >> 1;
++        lc3 += __builtin_popcountll(x3 & 0x1111111111111111ULL);
++        uint64_t x4 = word ^ xor_masks[4]; x4 &= x4 >> 2; x4 &= x4 >> 1;
++        lc4 += __builtin_popcountll(x4 & 0x1111111111111111ULL);
++      }
++      for (uint64_t i = full_e; i < e; ++i) {
++        uint8_t v = GetW(i);
++        if (v == 1) ++lc1;
++        else if (v == 2) ++lc2;
++        else if (v == 3) ++lc3;
++        else if (v == 4) ++lc4;
++      }
++      w_cnt[c][1] = lc1;
++      w_cnt[c][2] = lc2;
++      w_cnt[c][3] = lc3;
++      w_cnt[c][4] = lc4;
++
++      int64_t lones = 0;
++      uint64_t full_e64 = e & ~63ULL;
++      for (uint64_t li = s >> 6; li < (full_e64 >> 6); ++li) {
++        lones += __builtin_popcountll(last_data[li]);
++      }
++      if (e > full_e64) {
++        uint64_t mask = (1ULL << (e - full_e64)) - 1;
++        lones += __builtin_popcountll(last_data[full_e64 >> 6] & mask);
++      }
++      last_cnt[c] = lones;
++    }
++
++    int64_t w_prefix[n_chunks + 1][5] = {};
++    int64_t last_prefix[n_chunks + 1] = {};
++    for (unsigned c = 0; c < n_chunks; ++c) {
++      for (unsigned a = 1; a <= 4; ++a) {
++        w_prefix[c + 1][a] = w_prefix[c][a] + w_cnt[c][a];
++      }
++      last_prefix[c + 1] = last_prefix[c] + last_cnt[c];
++    }
++
++    auto rank_last_excl = [&](int64_t pos) -> int64_t {
++      // number of 1-bits in last[0 .. pos-1]
++      if (pos <= 0) return 0;
++      if (static_cast<uint64_t>(pos) >= N) return last_prefix[n_chunks];
++      unsigned c = 0;
++      while (c + 1 < n_chunks && chunk_bounds[c + 1] <= static_cast<uint64_t>(pos)) {
++        ++c;
++      }
++      int64_t sum = last_prefix[c];
++      uint64_t s = chunk_bounds[c];
++      uint64_t p = static_cast<uint64_t>(pos);
++      uint64_t p64 = p & ~63ULL;
++      for (uint64_t li = s >> 6; li < (p64 >> 6); ++li) {
++        sum += __builtin_popcountll(last_data[li]);
++      }
++      if (p > p64) {
++        uint64_t mask = (1ULL << (p - p64)) - 1;
++        sum += __builtin_popcountll(last_data[p64 >> 6] & mask);
++      }
++      return sum;
++    };
++
+     for (unsigned i = 1; i < kAlphabetSize + 2; ++i) {
+-      rank_f_[i] = rs_last_.rank(f_[i] - 1);
++      rank_f_[i] = rank_last_excl(f_[i]);
+     }
+ 
+-    for (uint64_t i = 0; i < content_.meta.item_count(); ++i) {
+-      if (GetW(i) == 0) {
+-        SetInvalidEdge(i);
++    auto select_last = [&](int64_t k) -> int64_t {
++      // 0-based k-th 1-bit in last
++      unsigned lo = 0, hi = n_chunks;
++      while (lo + 1 < hi) {
++        unsigned mid = (lo + hi) >> 1;
++        if (last_prefix[mid] <= k) lo = mid;
++        else hi = mid;
++      }
++      int64_t rem = k - last_prefix[lo];
++      uint64_t wi = chunk_bounds[lo] >> 6;
++      while (true) {
++        uint64_t word = last_data[wi];
++        int64_t pop = __builtin_popcountll(word);
++        if (rem < pop) {
++          return static_cast<int64_t>(
++              (wi << 6) + kmlib::internal::Select64Branchless(word, rem));
++        }
++        rem -= pop;
++        ++wi;
++      }
++    };
++
++    // Pass 2: streaming monotonic LF fill for fwd_[] and bwd_[] + invalid W==0
++#pragma omp parallel for schedule(static)
++    for (unsigned c = 0; c < n_chunks; ++c) {
++      uint64_t s = chunk_bounds[c];
++      uint64_t e_end = chunk_bounds[c + 1];
++      if (s >= e_end) continue;
++
++      int64_t cur_last[5];
++      for (unsigned a = 1; a <= 4; ++a) {
++        int64_t cnt = w_prefix[c][a];
++        if (cnt == 0) {
++          cur_last[a] = f_[a] - 1;
++        } else {
++          cur_last[a] = select_last(rank_f_[a] + cnt - 1);
++        }
++      }
++
++      uint64_t e = s;
++      while (e < e_end) {
++        uint64_t word = w_data[e >> 4];
++        uint64_t block_end = std::min(e_end, (e & ~15ULL) + 16);
++        uint64_t shift = (e & 15ULL) * 4;
++        for (; e < block_end; ++e, shift += 4) {
++          uint8_t w = static_cast<uint8_t>((word >> shift) & 0xFULL);
++          if (w == 0) {
++            fwd_[e] = 0;
++            SetInvalidEdge(e);
++          } else if (w <= 4) {
++            int64_t prev = cur_last[w];
++            int64_t nxt = NextOneInLast(last_data, N, prev);
++            cur_last[w] = nxt;
++            fwd_[e] = static_cast<uint32_t>(nxt);
++            uint32_t e32 = static_cast<uint32_t>(e);
++            for (int64_t y = prev + 1; y <= nxt; ++y) {
++              bwd_[y] = e32;
++            }
++          } else {
++            fwd_[e] = static_cast<uint32_t>(cur_last[w - 4]);
++          }
++        }
+       }
+     }
+   }
+ 
++ public:
++
+   uint64_t size() const { return content_.meta.item_count(); }
+ 
+   uint32_t k() const { return k_; }
+@@ -74,7 +275,13 @@ class SDBG {
+            1u;
+   }
+ 
+-  int64_t GetLastIndex(uint64_t x) const { return rs_last_.succ(x); }
++  int64_t GetLastIndex(uint64_t x) const {
++    if (use_direct_lf_) {
++      return NextOneInLast(content_.last.data(), size(),
++                           static_cast<int64_t>(x) - 1);
++    }
++    return rs_last_.succ(x);
++  }
+ 
+   uint8_t LastCharOf(uint64_t x) const {
+     for (uint8_t i = 1; i < kAlphabetSize + 2; ++i) {
+@@ -105,6 +312,9 @@ class SDBG {
+   }
+ 
+   uint64_t Forward(uint64_t edge_id) const {  // the last edge edge_id points to
++    if (use_direct_lf_) {
++      return fwd_[edge_id];
++    }
+     uint8_t a = GetW(edge_id);
+     if (a > kAlphabetSize) {
+       a -= kAlphabetSize;
+@@ -115,6 +325,9 @@ class SDBG {
+ 
+   uint64_t Backward(
+       uint64_t edge_id) const {  // the first edge points to edge_id
++    if (use_direct_lf_) {
++      return bwd_[edge_id];
++    }
+     uint8_t a = LastCharOf(edge_id);
+     int64_t count_a = rs_last_.rank(edge_id - 1) - rank_f_[a];
+     return rs_w_.select(a, count_a);
+@@ -396,6 +609,42 @@ class SDBG {
+       return kNullID;
+     }
+   }
++  /**
++   * Fast predecessor for an edge already known to be on a valid simple path
++   * (in-degree == 1): if Backward(edge_id) is valid, it MUST be the unique prev.
++   */
++  uint64_t FastSimplePrevEdge(uint64_t edge_id) const {
++    uint64_t first = Backward(edge_id);
++    if (IsValidEdge(first)) {
++      return first;
++    }
++    return UniquePrevEdge(edge_id);
++  }
++  bool HasDirectLF() const { return use_direct_lf_; }
++  /**
++   * Fast check for whether valid edge e has a unique valid incoming partner
++   * (i.e. indegree of Forward(e) == 1), using L1-local scan when W(e) in 1..4.
++   */
++  bool DestHasUniqueIncoming(uint64_t edge_id) const {
++    uint8_t w = GetW(edge_id);
++    if (w >= 1 && w <= kAlphabetSize) {
++      unsigned count_ones = IsLastOrTip(edge_id);
++      uint64_t N = size();
++      for (uint64_t y = edge_id + 1;
++           count_ones < kAlphabetSize + 1 && y < N; ++y) {
++        count_ones += IsLastOrTip(y);
++        uint8_t cur_char = GetW(y);
++        if (cur_char == w) {
++          return true;
++        } else if (cur_char == w + kAlphabetSize && IsValidEdge(y)) {
++          return false;
++        }
++      }
++      return true;
++    }
++    // w in 5..8: rare (~1%), fall back to standard check
++    return UniquePrevEdge(Forward(edge_id)) != kNullID;
++  }
+   /**
+    * @param edge_id
+    * @return if the edge has only one incoming edge which is on a simple path,
+@@ -484,6 +733,9 @@ class SDBG {
+   kmlib::RankAndSelect<kAlphabetSize, kWAlphabetSize> rs_w_;
+   kmlib::RankAndSelect<1, 2> rs_last_;
+   kmlib::RankAndSelect<1, 2, kmlib::rnsmode::kRankOnly> rs_is_tip_;
++  bool use_direct_lf_{false};
++  std::vector<uint32_t> fwd_;
++  std::vector<uint32_t> bwd_;
+ };
+ 
+ #endif  // MEGAHIT_SDBG_H
+diff --git a/src/sequence/io/contig/contig_writer.h b/src/sequence/io/contig/contig_writer.h
+index e1047a3..baa2843 100644
+--- a/src/sequence/io/contig/contig_writer.h
++++ b/src/sequence/io/contig/contig_writer.h
+@@ -7,6 +7,8 @@
+ 
+ #include <definitions.h>
+ #include <atomic>
++#include <cstdio>
++#include <mutex>
+ #include <string>
+ #include "utils/utils.h"
+ 
+@@ -14,6 +16,7 @@ class ContigWriter {
+  public:
+   explicit ContigWriter(const std::string file_name) : file_name_(file_name) {
+     file_ = xfopen(file_name.c_str(), "w");
++    setvbuf(file_, nullptr, _IOFBF, 1 << 20);
+   }
+ 
+   ~ContigWriter() {
+@@ -25,19 +28,42 @@ class ContigWriter {
+ 
+   void WriteContig(const std::string &ascii_contig, unsigned k_size,
+                    long long id, int flag, double multi) {
+-    pfprintf(file_, ">k{}_{} flag={} multi={.4} len={}\n{s}\n", k_size, id,
+-             flag, multi, ascii_contig.length(), ascii_contig.c_str());
++    char hdr[128];
++    int hlen = std::snprintf(hdr, sizeof(hdr),
++                             ">k%u_%lld flag=%d multi=%.4f len=%zu\n",
++                             k_size, id, flag, multi, ascii_contig.length());
++    std::string buf;
++    buf.reserve(hlen + ascii_contig.length() + 1);
++    buf.append(hdr, hlen);
++    buf.append(ascii_contig);
++    buf.push_back('\n');
++    {
++      std::lock_guard<std::mutex> lk(write_mu_);
++      std::fwrite(buf.data(), 1, buf.size(), file_);
++    }
+     n_contigs_.fetch_add(1, std::memory_order_relaxed);
+     n_bases_.fetch_add(
+-        ascii_contig.length() + (flag & contig_flag::kLoop) ? 28 : 0,
++        ascii_contig.length() + ((flag & contig_flag::kLoop) ? 28 : 0),
+         std::memory_order_relaxed);
+   }
+ 
+   void WriteLocalContig(const std::string &ascii_contig,
+                         int64_t origin_contig_id, int strand,
+                         int64_t contig_id) {
+-    pfprintf(file_, ">lc_{}_strand_{}_id_{} flag=0 multi=1\n{s}\n",
+-             origin_contig_id, strand, contig_id, ascii_contig.c_str());
++    char hdr[128];
++    int hlen = std::snprintf(
++        hdr, sizeof(hdr), ">lc_%lld_strand_%d_id_%lld flag=0 multi=1\n",
++        static_cast<long long>(origin_contig_id), strand,
++        static_cast<long long>(contig_id));
++    std::string buf;
++    buf.reserve(hlen + ascii_contig.length() + 1);
++    buf.append(hdr, hlen);
++    buf.append(ascii_contig);
++    buf.push_back('\n');
++    {
++      std::lock_guard<std::mutex> lk(write_mu_);
++      std::fwrite(buf.data(), 1, buf.size(), file_);
++    }
+     n_contigs_.fetch_add(1, std::memory_order_relaxed);
+     n_bases_.fetch_add(ascii_contig.length(), std::memory_order_relaxed);
+   }
+@@ -45,6 +71,7 @@ class ContigWriter {
+  private:
+   std::string file_name_;
+   std::FILE *file_;
++  std::mutex write_mu_;
+   std::atomic<int64_t> n_contigs_{0};
+   std::atomic<int64_t> n_bases_{0};
+ };
+diff --git a/src/sorting/base_engine.cpp b/src/sorting/base_engine.cpp
+index 5ddc0c1..9fcc089 100644
+--- a/src/sorting/base_engine.cpp
++++ b/src/sorting/base_engine.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "base_engine.h"
+ #include <omp.h>
++#include <atomic>
+ #include <cmath>
+ 
+ namespace {
+@@ -63,9 +64,13 @@ void BaseSequenceSortingEngine::AdjustMemory() {
+     }
+   }
+ 
++  int64_t top_n_sum = 0;
++  for (unsigned i = 0; i < n_threads_ && i < kNumBuckets; ++i) {
++    top_n_sum += bucket_sizes_[i];
++  }
+   int64_t est_lv2_items =
+-      std::max(3 * total_bucket_size / std::max(1, num_non_empty) * n_threads_,
+-               max_bucket_size);
++      std::max({3 * total_bucket_size / std::max(1, num_non_empty) * n_threads_,
++                max_bucket_size, top_n_sum});
+ 
+   int64_t mem_remained = host_mem_ - meta_.memory_for_data;
+   const int64_t min_lv1_items = std::max(
+@@ -88,8 +93,16 @@ void BaseSequenceSortingEngine::AdjustMemory() {
+   }
+ 
+   if (mem_flag_ == 1) {
+-    // auto set memory
+-    int64_t est_lv1_items = total_bucket_size / (kDefaultLv1ScanTime - 0.5);
++    // auto set memory: use larger Lv1 buffer (up to 450M items = 1.8GB, keeping
++    // byte offsets safely < INT32_MAX) when it comfortably fits (<= 25% of RAM),
++    // reducing 8 Lv1 passes down to 1-2 passes.
++    int64_t target_lv1 = std::min<int64_t>(total_bucket_size, 450000000LL);
++    int64_t target_mem =
++        target_lv1 * kLv1BytePerItem + est_lv2_items * lv2_bytes_per_item;
++    int64_t est_lv1_items =
++        (target_mem <= mem_remained / 4)
++            ? target_lv1
++            : static_cast<int64_t>(total_bucket_size / (kDefaultLv1ScanTime - 0.5));
+     est_lv1_items = std::max(est_lv1_items, max_bucket_size);
+     int64_t mem_needed =
+         est_lv1_items * kLv1BytePerItem + est_lv2_items * lv2_bytes_per_item;
+@@ -319,10 +332,16 @@ void BaseSequenceSortingEngine::Lv1FetchAndSortLaunchMt() {
+   Lv2ThreadStatus thread_status{};
+   thread_status.thread_offset.resize(n_threads_, -1);
+   thread_status.rank.resize(n_threads_, 0);
++  std::atomic<unsigned> next_bucket(lv1_start_bucket_);
+   omp_set_num_threads(n_threads_);
+-#pragma omp parallel for schedule(dynamic)
+-  for (auto i = lv1_start_bucket_; i < lv1_end_bucket_; ++i) {
+-    Lv2Sort(&thread_status, i, omp_get_thread_num());
++#pragma omp parallel num_threads(n_threads_)
++  {
++    int tid = omp_get_thread_num();
++    while (true) {
++      unsigned b = next_bucket.fetch_add(1, std::memory_order_relaxed);
++      if (b >= lv1_end_bucket_) break;
++      Lv2Sort(&thread_status, b, tid);
++    }
+   }
+ }
+ 
+diff --git a/src/sorting/kmer_counter.cpp b/src/sorting/kmer_counter.cpp
+index c57cf97..5bb107f 100644
+--- a/src/sorting/kmer_counter.cpp
++++ b/src/sorting/kmer_counter.cpp
+@@ -115,6 +115,37 @@ void KmerCounter::Lv0CalcBucketSize(int64_t seq_from, int64_t seq_to,
+                                     std::array<int64_t, kNumBuckets> *out) {
+   std::array<int64_t, kNumBuckets> &bucket_sizes = *out;
+   std::fill(bucket_sizes.begin(), bucket_sizes.end(), 0);
++  const unsigned kp1 = opt_.k + 1;
++  if (kp1 <= 32) {
++    const unsigned shift_bot = (32u - kp1) * 2u;
++    const uint64_t kmer_mask = (~0ULL) << shift_bot;
++    const unsigned key_shift = 64u - kBucketPrefixLength * kBitsPerEdgeChar;
++    Kmer<2, uint32_t> edge, rev_edge;
++    for (int64_t read_id = seq_from; read_id < seq_to; ++read_id) {
++      auto seq_view = seq_pkg_.GetSeqView(read_id);
++      auto read_length = seq_view.length();
++      if (read_length < kp1) continue;
++      auto start_ptr_and_offset = seq_view.raw_address();
++      edge.InitFromPtr(start_ptr_and_offset.first, start_ptr_and_offset.second, kp1);
++      rev_edge = edge;
++      rev_edge.ReverseComplement(kp1);
++      uint64_t kf = (static_cast<uint64_t>(edge.data()[0]) << 32) | edge.data()[1];
++      uint64_t kr = (static_cast<uint64_t>(rev_edge.data()[0]) << 32) | rev_edge.data()[1];
++      const uint32_t *raw_w = start_ptr_and_offset.first;
++      const unsigned raw_off = start_ptr_and_offset.second;
++      unsigned last_char_offset = opt_.k;
++      while (true) {
++        uint64_t canon = (kr < kf) ? kr : kf;
++        bucket_sizes[canon >> key_shift]++;
++        if (++last_char_offset >= read_length) break;
++        unsigned pos = raw_off + last_char_offset;
++        uint8_t c = (raw_w[pos >> 4] >> ((15u - (pos & 15u)) << 1)) & 3u;
++        kf = (kf << 2) | (static_cast<uint64_t>(c) << shift_bot);
++        kr = ((kr >> 2) | (static_cast<uint64_t>(3u - c) << 62)) & kmer_mask;
++      }
++    }
++    return;
++  }
+   GenericKmer edge, rev_edge;  // (k+1)-mer and its rc
+ 
+   for (int64_t read_id = seq_from; read_id < seq_to; ++read_id) {
+@@ -157,6 +188,49 @@ void KmerCounter::Lv0CalcBucketSize(int64_t seq_from, int64_t seq_to,
+ 
+ void KmerCounter::Lv1FillOffsets(OffsetFiller &filler, int64_t seq_from,
+                                  int64_t seq_to) {
++  const unsigned kp1 = opt_.k + 1;
++  if (kp1 <= 32) {
++    const unsigned shift_bot = (32u - kp1) * 2u;
++    const uint64_t kmer_mask = (~0ULL) << shift_bot;
++    const unsigned key_shift = 64u - kBucketPrefixLength * kBitsPerEdgeChar;
++    Kmer<2, uint32_t> edge, rev_edge;
++    for (int64_t read_id = seq_from; read_id < seq_to; ++read_id) {
++      auto seq_view = seq_pkg_.GetSeqView(read_id);
++      auto read_length = seq_view.length();
++      if (read_length < kp1) continue;
++      auto ptr_and_offset = seq_view.raw_address();
++      edge.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second, kp1);
++      rev_edge = edge;
++      rev_edge.ReverseComplement(kp1);
++      uint64_t kf = (static_cast<uint64_t>(edge.data()[0]) << 32) | edge.data()[1];
++      uint64_t kr = (static_cast<uint64_t>(rev_edge.data()[0]) << 32) | rev_edge.data()[1];
++      const uint32_t *raw_w = ptr_and_offset.first;
++      const unsigned raw_off = ptr_and_offset.second;
++      int64_t base_pkg_off = seq_view.full_offset_in_pkg();
++      unsigned last_char_offset = opt_.k;
++      while (true) {
++        if (kr < kf) {
++          unsigned key = static_cast<unsigned>(kr >> key_shift);
++          if (filler.IsHandling(key)) {
++            filler.WriteNextOffset(
++                key, ((base_pkg_off + (last_char_offset - opt_.k)) << 1) | 1);
++          }
++        } else {
++          unsigned key = static_cast<unsigned>(kf >> key_shift);
++          if (filler.IsHandling(key)) {
++            filler.WriteNextOffset(
++                key, ((base_pkg_off + (last_char_offset - opt_.k)) << 1));
++          }
++        }
++        if (++last_char_offset >= read_length) break;
++        unsigned pos = raw_off + last_char_offset;
++        uint8_t c = (raw_w[pos >> 4] >> ((15u - (pos & 15u)) << 1)) & 3u;
++        kf = (kf << 2) | (static_cast<uint64_t>(c) << shift_bot);
++        kr = ((kr >> 2) | (static_cast<uint64_t>(3u - c) << 62)) & kmer_mask;
++      }
++    }
++    return;
++  }
+   GenericKmer edge, rev_edge;  // (k+1)-mer and its rc
+   unsigned key;
+   for (int64_t read_id = seq_from; read_id < seq_to; ++read_id) {
+diff --git a/src/sorting/seq_to_sdbg.cpp b/src/sorting/seq_to_sdbg.cpp
+index 13fb0b3..aabe8db 100644
+--- a/src/sorting/seq_to_sdbg.cpp
++++ b/src/sorting/seq_to_sdbg.cpp
+@@ -182,6 +182,7 @@ void SeqToSdbg::GenMercyEdges() {
+ 
+   int64_t num_mercy_edges = 0;
+   int64_t num_mercy_reads = 0;
++  std::vector<std::vector<GenericKmer>> thread_mercy(num_threads);
+ 
+   while (true) {
+     const auto &batch_reads = reader.Next();
+@@ -192,162 +193,161 @@ void SeqToSdbg::GenMercyEdges() {
+           batch_reads.seq_count());
+ 
+     num_mercy_reads += batch_reads.seq_count();
+-    mercy_edges.clear();
++    for (int t = 0; t < num_threads; ++t) thread_mercy[t].clear();
+ 
+-#pragma omp parallel for reduction(+ : num_mercy_edges)
+-    for (unsigned read_id = 0; read_id < batch_reads.seq_count(); ++read_id) {
+-      auto seq_view = batch_reads.GetSeqView(read_id);
+-      unsigned read_len = seq_view.length();
+-
+-      if (read_len < opt_.k + 2) {
+-        continue;
+-      }
+-
+-      std::vector<bool> has_in, has_out;
++#pragma omp parallel reduction(+ : num_mercy_edges)
++    {
++      int tid = omp_get_thread_num();
++      auto &local_mercy = thread_mercy[tid];
++      std::vector<uint8_t> has_in, has_out;
+       GenericKmer kmer, rev_kmer;
++#pragma omp for schedule(dynamic, 256)
++      for (unsigned read_id = 0; read_id < batch_reads.seq_count(); ++read_id) {
++        auto seq_view = batch_reads.GetSeqView(read_id);
++        unsigned read_len = seq_view.length();
+ 
+-      has_in.resize(read_len);
+-      has_out.resize(read_len);
+-      std::fill(has_in.begin(), has_in.end(), false);
+-      std::fill(has_out.begin(), has_out.end(), false);
+-
+-      auto ptr_and_offset = seq_view.raw_address();
+-      kmer.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second, opt_.k);
+-      rev_kmer = kmer;
+-      rev_kmer.ReverseComplement(opt_.k);
+-
+-      // mark those positions with in/out
+-      for (int i = 0; i + opt_.k <= read_len; ++i) {
+-        if (!has_in[i]) {
+-          // search rc
+-          if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+-                               opt_.k) != -1) {
+-            has_in[i] = true;
+-          } else {
+-            // left append ACGT to kmer, if the (k+1)-mer exist, the kmer has in
+-            rev_kmer.SetBase(opt_.k, 3);  // rev kmer is used to compare to
+-                                          // kmer, if it's smaller, kmer
+-            // would not exist in the table
+-            kmer.ShiftPreappend(0, opt_.k + 1);
+-
+-            for (int c = 0; c < 4; ++c) {
+-              kmer.SetBase(0, c);
++        if (read_len < opt_.k + 2) {
++          continue;
++        }
+ 
+-              if (kmer.cmp(rev_kmer, opt_.k + 1) > 0) {
+-                break;
++        has_in.assign(read_len, 0);
++        has_out.assign(read_len, 0);
++
++        auto ptr_and_offset = seq_view.raw_address();
++        kmer.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second, opt_.k);
++        rev_kmer = kmer;
++        rev_kmer.ReverseComplement(opt_.k);
++
++        // mark those positions with in/out
++        for (int i = 0; i + opt_.k <= read_len; ++i) {
++          if (!has_in[i]) {
++            // search rc
++            if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
++                                 opt_.k) != -1) {
++              has_in[i] = 1;
++            } else {
++              // left append ACGT to kmer, if the (k+1)-mer exist, the kmer has in
++              rev_kmer.SetBase(opt_.k, 3);
++              kmer.ShiftPreappend(0, opt_.k + 1);
++
++              for (int c = 0; c < 4; ++c) {
++                kmer.SetBase(0, c);
++
++                if (kmer.cmp(rev_kmer, opt_.k + 1) > 0) {
++                  break;
++                }
++
++                if (BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_,
++                                     opt_.k + 1) != -1) {
++                  has_in[i] = 1;
++                  break;
++                }
+               }
+ 
+-              if (BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_,
+-                                   opt_.k + 1) != -1) {
+-                has_in[i] = true;
+-                break;
+-              }
++              rev_kmer.SetBase(opt_.k, 0);
++              kmer.ShiftAppend(0, opt_.k + 1);  // clean the k+1-th char
+             }
+-
+-            rev_kmer.SetBase(opt_.k, 0);
+-            kmer.ShiftAppend(0, opt_.k + 1);  // clean the k+1-th char
+           }
+-        }
+ 
+-        // check whether has out
+-        int64_t edge_id =
+-            BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_, opt_.k);
++          // check whether has out
++          int64_t edge_id =
++              BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_, opt_.k);
+ 
+-        if (edge_id != -1) {
+-          has_out[i] = true;
++          if (edge_id != -1) {
++            has_out[i] = 1;
+ 
+-          // BWT see whether the next has in too
+-          if (i + opt_.k < read_len &&
+-              seq_pkg_.GetSeqView(edge_id).base_at(opt_.k) ==
+-                  seq_view.base_at(i + opt_.k)) {
+-            has_in[i + 1] = true;
+-          }
+-        } else {
+-          // search the rc
+-          kmer.SetBase(opt_.k, 3);
+-          int next_char =
+-              i + opt_.k < read_len ? 3 - seq_view.base_at(i + opt_.k) : 0;
+-          rev_kmer.ShiftPreappend(next_char, opt_.k + 1);
+-
+-          if (rev_kmer.cmp(kmer, opt_.k + 1) <= 0 &&
+-              BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+-                               opt_.k + 1) != -1) {
+-            has_out[i] = true;
+-            has_in[i + 1] = true;
++            // BWT see whether the next has in too
++            if (i + opt_.k < read_len &&
++                seq_pkg_.GetSeqView(edge_id).base_at(opt_.k) ==
++                    seq_view.base_at(i + opt_.k)) {
++              has_in[i + 1] = 1;
++            }
+           } else {
+-            for (int c = 0; c < 4; ++c) {
+-              if (c == next_char) {
+-                continue;
+-              }
+-
+-              rev_kmer.SetBase(0, c);
+-
+-              if (rev_kmer.cmp(kmer, opt_.k + 1) > 0) {
+-                break;
+-              }
+-
+-              if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+-                                   opt_.k + 1) != -1) {
+-                has_out[i] = true;
+-                break;
++            // search the rc
++            kmer.SetBase(opt_.k, 3);
++            int next_char =
++                i + opt_.k < read_len ? 3 - seq_view.base_at(i + opt_.k) : 0;
++            rev_kmer.ShiftPreappend(next_char, opt_.k + 1);
++
++            if (rev_kmer.cmp(kmer, opt_.k + 1) <= 0 &&
++                BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
++                                 opt_.k + 1) != -1) {
++              has_out[i] = 1;
++              has_in[i + 1] = 1;
++            } else {
++              for (int c = 0; c < 4; ++c) {
++                if (c == next_char) {
++                  continue;
++                }
++
++                rev_kmer.SetBase(0, c);
++
++                if (rev_kmer.cmp(kmer, opt_.k + 1) > 0) {
++                  break;
++                }
++
++                if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
++                                     opt_.k + 1) != -1) {
++                  has_out[i] = 1;
++                  break;
++                }
+               }
+             }
+-          }
+ 
+-          kmer.SetBase(opt_.k, 0);
+-          rev_kmer.ShiftAppend(0, opt_.k + 1);
+-        }
++            kmer.SetBase(opt_.k, 0);
++            rev_kmer.ShiftAppend(0, opt_.k + 1);
++          }
+ 
+-        // shift kmer and rev_kmer
+-        if (i + opt_.k < read_len) {
+-          int next_char = seq_view.base_at(i + opt_.k);
+-          kmer.ShiftAppend(next_char, opt_.k);
+-          rev_kmer.ShiftPreappend(3 - next_char, opt_.k);
++          // shift kmer and rev_kmer
++          if (i + opt_.k < read_len) {
++            int next_char = seq_view.base_at(i + opt_.k);
++            kmer.ShiftAppend(next_char, opt_.k);
++            rev_kmer.ShiftPreappend(3 - next_char, opt_.k);
++          }
+         }
+-      }
+ 
+-      // adding mercy edges
+-      int last_no_out = -1;
++        // adding mercy edges
++        int last_no_out = -1;
+ 
+-      for (int i = 0; i + opt_.k <= read_len; ++i) {
+-        switch (has_in[i] | (int(has_out[i]) << 1)) {
+-          case 1: {  // has incoming only
+-            last_no_out = i;
+-            break;
+-          }
++        for (int i = 0; i + opt_.k <= read_len; ++i) {
++          switch (has_in[i] | (int(has_out[i]) << 1)) {
++            case 1: {  // has incoming only
++              last_no_out = i;
++              break;
++            }
+ 
+-          case 2: {  // has outgoing only
+-            if (last_no_out >= 0) {
+-              for (int j = last_no_out; j < i; ++j) {
++            case 2: {  // has outgoing only
++              if (last_no_out >= 0) {
+                 auto raw_address = seq_view.raw_address();
+-                GenericKmer mercy_edge(raw_address.first,
+-                                       raw_address.second + j, opt_.k + 1);
+-                std::lock_guard<SpinLock> lk(mercy_lock);
+-                mercy_edges.emplace_back(mercy_edge);
++                for (int j = last_no_out; j < i; ++j) {
++                  local_mercy.emplace_back(raw_address.first,
++                                           raw_address.second + j, opt_.k + 1);
++                }
++
++                num_mercy_edges += i - last_no_out;
+               }
+ 
+-              num_mercy_edges += i - last_no_out;
++              last_no_out = -1;
++              break;
+             }
+ 
+-            last_no_out = -1;
+-            break;
+-          }
+-
+-          case 3: {  // has in and out
+-            last_no_out = -1;
+-            break;
+-          }
++            case 3: {  // has in and out
++              last_no_out = -1;
++              break;
++            }
+ 
+-          default: {
+-            // do nothing
+-            break;
++            default: {
++              break;
++            }
+           }
+         }
+       }
+     }
+ 
+-    for (const auto &mercy_edge : mercy_edges) {
+-      seq_pkg_.AppendCompactSequence(mercy_edge.data(), opt_.k + 1);
++    for (int t = 0; t < num_threads; ++t) {
++      for (const auto &mercy_edge : thread_mercy[t]) {
++        seq_pkg_.AppendCompactSequence(mercy_edge.data(), opt_.k + 1);
++      }
+     }
+   }
+ 
+diff --git a/src/utils/cpu_dispatch.h b/src/utils/cpu_dispatch.h
+index ec01bb6..ba47018 100644
+--- a/src/utils/cpu_dispatch.h
++++ b/src/utils/cpu_dispatch.h
+@@ -1,10 +1,7 @@
+-//
+-// Created by vout on 4/14/19.
+-//
+-
+ #ifndef MEGAHIT_CPU_DISPATCH_H
+ #define MEGAHIT_CPU_DISPATCH_H
+ 
++#if defined(__x86_64__) || defined(_M_X64)
+ inline bool HasPopcnt() {
+   unsigned eax, ebx, ecx, edx;
+ #ifdef _MSC_VER
+@@ -32,5 +29,9 @@ inline bool HasBmi2() {
+ #endif
+   return ebx >> 8U & 1U;
+ }
++#else
++inline bool HasPopcnt() { return false; }
++inline bool HasBmi2() { return false; }
++#endif
+ 
+ #endif  // MEGAHIT_CPU_DISPATCH_H

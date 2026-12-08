@@ -1,0 +1,17 @@
+[package]
+name = "bm-uemb"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-PyTorch pure-CPU 64-D Graded Evolutionary Metric Embedding trainer & UEMB exporter (Accelerate BLAS / SIMD GEMM, zero external deps)"
+
+[[bin]]
+name = "bm-uemb"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false

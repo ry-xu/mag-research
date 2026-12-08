@@ -1,0 +1,156 @@
+{
+ "sources": {
+  "commit_series": "commit_series.csv.gz (per-run commit table; not shipped)",
+  "queue": "live queue.sqlite (immutable read)",
+  "yardstick": "internal planning note (not shipped)"
+ },
+ "budget_usd": 8602.26,
+ "runs_actual": 60104,
+ "queue_population": 216869,
+ "donor_kind": {
+  "self": 59954,
+  "biome": 5573,
+  "sibling": 113787,
+  "stratum_enov": 25504,
+  "stratum": 11996,
+  "global_first_touch": 55
+ },
+ "queue_population_statuses": [
+  "CLAIMED",
+  "COMPLETED",
+  "FAILED",
+  "PAUSED",
+  "READY"
+ ],
+ "saturation_fit": {
+  "beta_study": 0.0887,
+  "S_other": 3997.8,
+  "n_biome_params": 36,
+  "S_biome": {
+   "anaerobic_digester": 2302.4,
+   "river_pond_paddy": 2428.7,
+   "environmental_metagenome": 3041.9,
+   "unmapped_metag_post2024": 3469.9,
+   "compost_landfill": 3645.1,
+   "ecological_genomic_labeled": 3671.7,
+   "wild_amphibian_gut": 3678.1,
+   "wild_primate_gut": 4060.1,
+   "lake_water": 4102.6,
+   "wild_marsupial_gut": 4400.2,
+   "plant_metagenome": 4705.9,
+   "wild_reptile_gut": 4835.3,
+   "non_chordate_other_shotgun": 5028.6,
+   "marine": 5931.8,
+   "biofilm_true": 6738.7,
+   "rhizosphere": 6794.1,
+   "bioreactor": 6944.4,
+   "freshwater_sediment": 7069.5,
+   "glacier_snow": 7474.6,
+   "ecological_shotgun_other": 8024.0,
+   "pelagic_seawater": 9272.3,
+   "activated_sludge": 10844.5,
+   "marine_sediment": 10856.3,
+   "aquatic_metagenome": 12592.9,
+   "wild_rodent_gut": 14363.2,
+   "wastewater": 20004.0,
+   "wild_ungulate_gut": 21731.8,
+   "hot_spring": 25302.5,
+   "sediment_true": 27652.5,
+   "unclassified_env_metagenome": 27833.6,
+   "ecological_metagenomes": 34072.4,
+   "cave_karst": 37278.7,
+   "freshwater": 48728.1,
+   "hydrothermal_vent": 63804.2,
+   "soil": 104529.7,
+   "groundwater": 272877.6
+  },
+  "weighted_r2": 0.1764,
+  "fit_rows": 23739
+ },
+ "cost_model": {
+  "usd_per_run": 0.0174,
+  "usd_per_gbp_capped": 0.0143,
+  "cap_gbp": 40.0,
+  "scale_to_actual": 0.9999
+ },
+ "validation": {
+  "model_replay_mq_end": 303049.4,
+  "canonical_mq_end": 282515.0,
+  "sum_n_novel_95": 296704.0,
+  "replay_over_canonical": 1.0727
+ },
+ "qs50_per_mq": 0.7685,
+ "model_to_canonical_calibration": 0.9322,
+ "curve3": {
+  "pivot_seq": 56773,
+  "pivot_usd": 8187.99,
+  "pivot_qs50": 198604.0,
+  "unit_factor_k": 2.0375,
+  "rate_hi_qs50_per_usd": 25.061,
+  "rate_lo_qs50_per_usd": 14.466,
+  "yardstick": {
+   "window": [
+    55245,
+    56773
+   ],
+   "net_spp_per_usd": 27.6,
+   "band_48_55": 12.3,
+   "band_42_48": 7.1,
+   "spend_at": 8236.0,
+   "source": "internal planning note (not shipped)"
+  }
+ },
+ "assumptions_2a": {
+  "f_host": {
+   "central": 0.79,
+   "low": 0.7,
+   "high": 0.87
+  },
+  "d_host": {
+   "central": 1.0,
+   "low": 0.3,
+   "high": 3.0
+  },
+  "n95_host": {
+   "central": 300,
+   "low": 100,
+   "high": 1000
+  }
+ },
+ "endpoints_at_budget": {
+  "usd": 8602.26,
+  "actual_qs50": 217109.0,
+  "actual_mq": 282515.0,
+  "actual_hq": 125327.0,
+  "model_replay_actual_order_mq": 303049.4,
+  "random_queue_mq_p05": 195064.2,
+  "random_queue_mq_p50": 197165.0,
+  "random_queue_mq_p95": 199512.8,
+  "random_queue_qs50_p05": 139746.8,
+  "random_queue_qs50_p50": 141251.9,
+  "random_queue_qs50_p95": 142933.9,
+  "random_allsra_qs50_central_p50": 38522.0,
+  "random_allsra_qs50_central_p05": 37389.0,
+  "random_allsra_qs50_central_p95": 39532.8,
+  "random_queue_qs50_beta_x2_p50": 127497.9,
+  "random_queue_qs50_beta_x4_p50": 106263.7,
+  "random_queue_qs50_S_half_p50": 115116.5,
+  "random_queue_qs50_S_double_p50": 158893.1,
+  "random_allsra_qs50_f_host_low_p50": 53254.5,
+  "random_allsra_qs50_f_host_high_p50": 24823.2,
+  "random_allsra_qs50_d_host_low_p50": 38438.2,
+  "random_allsra_qs50_d_host_high_p50": 38356.0,
+  "random_allsra_qs50_n95_host_low_p50": 38307.4,
+  "random_allsra_qs50_n95_host_high_p50": 38994.8,
+  "no_late_explore_qs50_central": 206791.3,
+  "no_late_explore_qs50_optimistic": 208985.8,
+  "no_late_explore_qs50_pessimistic": 204596.7
+ },
+ "ratios_at_budget": {
+  "actual_over_random_queue": 1.537,
+  "actual_over_random_allsra": 5.636,
+  "actual_minus_no_late_explore_central": 10317.7
+ },
+ "paths": 100,
+ "seed": 7
+}

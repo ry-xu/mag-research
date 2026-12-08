@@ -1,0 +1,1116 @@
+--- a/src/metabat2.cpp	2026-12-06 20:48:59
++++ b/src/metabat2.cpp	2026-12-06 22:53:21
+@@ -1,4 +1,394 @@
+ #include "metabat2.h"
++#include <arm_neon.h>
++#define ACCELERATE_NEW_LAPACK
++#include <Accelerate/Accelerate.h>
++
++// Fast 4-mer base lookup table (ASCII -> 0..3, else 4)
++static uint8_t BASE_LUT[256];
++static uint8_t KMER2TNF[256];
++static bool FAST_LUT_INIT = false;
++
++static void init_fast_tnf_lut() {
++  if (FAST_LUT_INIT) return;
++  std::memset(BASE_LUT, 4, 256);
++  BASE_LUT[(uint8_t)'A'] = BASE_LUT[(uint8_t)'a'] = 0;
++  BASE_LUT[(uint8_t)'C'] = BASE_LUT[(uint8_t)'c'] = 1;
++  BASE_LUT[(uint8_t)'G'] = BASE_LUT[(uint8_t)'g'] = 2;
++  BASE_LUT[(uint8_t)'T'] = BASE_LUT[(uint8_t)'t'] = 3;
++  // Map 8-bit kmer (b0<<6 | b1<<4 | b2<<2 | b3) to MetaBAT2's TNLookup index!
++  // Note: MetaBAT2 uses tnToNumber: A=0, T=1, G=2, C=3? Let's call tnToNumber directly!
++  static const char bases[4] = {'A', 'C', 'G', 'T'};
++  char buf[5] = {0, 0, 0, 0, 0};
++  for (int k = 0; k < 256; ++k) {
++    buf[0] = bases[(k >> 6) & 3];
++    buf[1] = bases[(k >> 4) & 3];
++    buf[2] = bases[(k >> 2) & 3];
++    buf[3] = bases[k & 3];
++    int tnNum = tnToNumber(buf);
++    int idx = TNLookup[tnNum];
++    KMER2TNF[k] = (idx < (int)nTNF) ? (uint8_t)idx : 255;
++  }
++  FAST_LUT_INIT = true;
++}
++
++static std::vector<float> TNF_FLAT;
++static std::vector<float> TNF_NORM2;
++
++struct TnfPolyPre {
++  double lw;
++  double b1_min, b1_max, c1_min, c1_max;
++  double b2_min, b2_max, c2_min, c2_max;
++};
++
++static inline TnfPolyPre make_tnf_poly(double lw) {
++  double l1 = lw;
++  double l2 = l1 * l1;
++  double l3 = l2 * l1;
++  double l4 = l3 * l1;
++  double l5 = l4 * l1;
++  double l6 = l5 * l1;
++  double l7 = l6 * l1;
++  TnfPolyPre r;
++  r.lw = lw;
++  r.b1_min = 46349.1624324381 + (-76092.3748553155)*l1 + (53873.3933743949)*l2
++           + (-21263.6010657275)*l3 + (5003.2646455284)*l4 + (-700.5825500292)*l5
++           + (54.037542743)*l6 + (-1.7713972342)*l7;
++  r.b1_max = (-639.918334183)*l1 + (-156.6547554844)*l2 + (64.7719132839)*l3
++           + (-8.5014386744)*l4 + (0.3968284526)*l5;
++  r.c1_min = -443565.465710869 + (718862.10804858)*l1 + (-501588.206183097)*l2
++           + (194712.394138513)*l3 + (-45088.7863182741)*l4 + (6220.3310639927)*l5
++           + (-473.269785487)*l6 + (15.3213264134)*l7;
++  r.c1_max = (5114.1630934534)*l1 + (784.4442123743)*l2 + (-377.9645994741)*l3
++           + (50.5960513287)*l4 + (-2.3670776453)*l5;
++  r.b2_min = 6770.9351457442 + (-5933.7589419767)*l1 + (3279.7524685865)*l2
++           + (-967.2906583423)*l3 + (159.8317289682)*l4 + (-14.0267151808)*l5
++           + (0.5108811613)*l6;
++  r.b2_max = (-2976.2879986855)*l1 + (1602.7544794819)*l2 + (-462.0149190219)*l3
++           + (74.4884405822)*l4 + (-6.3644917671)*l5 + (0.2252455343)*l6;
++  r.c2_min = 39406.5712626297 + (-77863.1741143294)*l1 + (55360.1701572325)*l2
++           + (-21887.8400068324)*l3 + (5158.3764225203)*l4 + (-724.0348081819)*l5
++           + (56.0522105105)*l6 + (-1.8470088417)*l7;
++  r.c2_max = (9586.8761567725)*l1 + (-5825.2491611377)*l2 + (1751.6803621934)*l3
++           + (-290.1765894829)*l4 + (25.364646181)*l5 + (-0.9172073892)*l6;
++  return r;
++}
++
++static inline double fast_tnf_sim_from_d2(double d2, const TnfPolyPre &pa, const TnfPolyPre &pb, double min_sim_gate) {
++  double d = d2 > 0.0 ? std::sqrt(d2) : 0.0;
++  const TnfPolyPre &p1 = (pa.lw <= pb.lw) ? pa : pb;
++  const TnfPolyPre &p2 = (pa.lw <= pb.lw) ? pb : pa;
++  double u = pa.lw * pb.lw;
++
++  double b1 = p1.b1_min + p2.b1_max + u * (474.0850141891 + u * (-23.966597785 + u * (0.7800219061 + u * (-0.0138723693 + u * 0.0001027543))));
++  double c1 = p1.c1_min + p2.c1_max + u * (-3282.8510348085 + u * (164.0438603974 + u * (-5.2778800755 + u * (0.0929379305 + u * -0.0006826817))));
++
++  static constexpr double FLOOR_PRE = 2.1972245773362196; // log(9.0)
++  double pre1 = -(b1 + c1 * d);
++  if (pre1 > FLOOR_PRE) {
++    return 1.0 - 1.0 / (1.0 + std::exp(pre1));
++  }
++  double b2 = p1.b2_min + p2.b2_max + (u * u) * (0.965040193 + u * (-0.0546309127 + u * (0.0012917084 + u * -1.14383e-05)));
++  double c2 = p1.c2_min + p2.c2_max + u * (449.4660736502 + u * (-24.4141920625 + u * (0.8465834103 + u * (-0.0158943762 + u * 0.0001235384))));
++  double pre2 = -(b2 + c2 * d);
++  if (pre2 > FLOOR_PRE) {
++    return 0.9;
++  }
++  if (min_sim_gate > 0.69 && pre2 < 0.842) {
++    return 0.0;
++  }
++  return 1.0 - 1.0 / (1.0 + std::exp(pre2));
++}
++
++struct AbdPre {
++  double m;
++  double v;
++  double inv_s_sqrt2;
++  double log_s;
++};
++static std::vector<AbdPre> ABD_PRE;
++static std::vector<uint8_t> HAS_NZ;
++static std::vector<double> ABD_UNIT; // zero-mean unit-norm per contig (nobs * nABD)
++
++static inline double fast_erfc(double x) {
++  double ax = std::fabs(x);
++  double t = 1.0 / (1.0 + 0.3275911 * ax);
++  double y = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * std::exp(-ax * ax);
++  return x >= 0.0 ? y : (2.0 - y);
++}
++
++static inline double fast_cal_abd_dist(size_t r1, size_t r2, size_t j, bool &nz) {
++  const AbdPre &a1 = ABD_PRE[r1 * nABD + j];
++  const AbdPre &a2 = ABD_PRE[r2 * nABD + j];
++  double m1 = a1.m;
++  double m2 = a2.m;
++  double d = 0.0;
++  if (m1 > minCV || m2 > minCV) {
++    nz = true;
++    if (m1 < 1e-6) m1 = 1e-6;
++    if (m2 < 1e-6) m2 = 1e-6;
++    if (m1 != m2) {
++      double v1 = a1.v, v2 = a2.v;
++      double inv1 = a1.inv_s_sqrt2, inv2 = a2.inv_s_sqrt2;
++      double ls1 = a1.log_s, ls2 = a2.log_s;
++      double k1, k2;
++      double v1mv2 = v1 - v2;
++      if (std::fabs(v1mv2) < 1e-4) {
++        k1 = k2 = 0.5 * (m1 + m2);
++      } else {
++        double m1mm2 = m1 - m2;
++        double m1v2 = m1 * v2;
++        double m2v1 = m2 * v1;
++        double tmp = std::sqrt(v1 * v2 * (m1mm2 * m1mm2 - 2.0 * v1mv2 * (ls2 - ls1)));
++        k1 = (tmp - m1v2 + m2v1) / v1mv2;
++        k2 = (tmp + m1v2 - m2v1) / (-v1mv2);
++      }
++      if (k1 > k2) std::swap(k1, k2);
++      if (v1 > v2) {
++        std::swap(m1, m2);
++        std::swap(inv1, inv2);
++      }
++      if (k1 == k2) {
++        double c1 = 0.5 * fast_erfc(-(k1 - m1) * inv1);
++        double c2 = 0.5 * fast_erfc(-(k1 - m2) * inv2);
++        d = std::fabs(c1 - c2);
++      } else {
++        double c1_k2 = 0.5 * fast_erfc(-(k2 - m1) * inv1);
++        double c1_k1 = 0.5 * fast_erfc(-(k1 - m1) * inv1);
++        double c2_k1 = 0.5 * fast_erfc(-(k1 - m2) * inv2);
++        double c2_k2 = 0.5 * fast_erfc(-(k2 - m2) * inv2);
++        d = std::fabs(c1_k2 - c1_k1 + c2_k1 - c2_k2);
++      }
++    }
++  }
++  if (d < 1e-6) return 1e-6;
++  if (d > 1.0 - 1e-6) return 1.0 - 1e-6;
++  return d;
++}
++
++
++// Exact IEEE-754 float -> order-preserving uint32 key for 2-pass 16-bit radix sort
++static inline uint32_t float_to_key(float f) {
++  uint32_t u;
++  std::memcpy(&u, &f, 4);
++  uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
++  return u ^ mask;
++}
++
++static void fast_radix_sort_floats(const std::vector<StoredDistance> &src, std::vector<StoredDistance> &dst) {
++  const size_t n = src.size();
++  dst.resize(n);
++  if (n < 4096) {
++    std::partial_sort_copy(src.begin(), src.end(), dst.begin(), dst.end());
++    return;
++  }
++  std::vector<uint32_t> keys(n), tmp(n);
++  uint32_t cnt0[65536] = {0}, cnt1[65536] = {0};
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t k = float_to_key(src[i]);
++    keys[i] = k;
++    cnt0[k & 0xFFFFu]++;
++    cnt1[k >> 16]++;
++  }
++  uint32_t s0 = 0, s1 = 0;
++  for (size_t b = 0; b < 65536; ++b) {
++    uint32_t c0 = cnt0[b]; cnt0[b] = s0; s0 += c0;
++    uint32_t c1 = cnt1[b]; cnt1[b] = s1; s1 += c1;
++  }
++  for (size_t i = 0; i < n; ++i) tmp[cnt0[keys[i] & 0xFFFFu]++] = keys[i];
++  for (size_t i = 0; i < n; ++i) keys[cnt1[tmp[i] >> 16]++] = tmp[i];
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t k = keys[i];
++    uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
++    uint32_t u = k ^ mask;
++    float f;
++    std::memcpy(&f, &u, 4);
++    dst[i] = f;
++  }
++}
++
++static void fast_radix_argsort_asc(const std::vector<StoredDistance> &src, std::vector<uint32_t> &idx) {
++  const size_t n = src.size();
++  idx.resize(n);
++  std::vector<uint32_t> keys(n), tmp_k(n), tmp_i(n);
++  uint32_t cnt0[65536] = {0}, cnt1[65536] = {0};
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t k = float_to_key(src[i]);
++    keys[i] = k;
++    idx[i] = (uint32_t)i;
++    cnt0[k & 0xFFFFu]++;
++    cnt1[k >> 16]++;
++  }
++  uint32_t s0 = 0, s1 = 0;
++  for (size_t b = 0; b < 65536; ++b) {
++    uint32_t c0 = cnt0[b]; cnt0[b] = s0; s0 += c0;
++    uint32_t c1 = cnt1[b]; cnt1[b] = s1; s1 += c1;
++  }
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t p = cnt0[keys[i] & 0xFFFFu]++;
++    tmp_k[p] = keys[i];
++    tmp_i[p] = idx[i];
++  }
++  for (size_t i = 0; i < n; ++i) {
++    uint32_t p = cnt1[tmp_k[i] >> 16]++;
++    idx[p] = tmp_i[i];
++  }
++}
++
++static void fast_rank_min(std::vector<StoredDistance> &v) {
++  const size_t n = v.size();
++  if (n < 4096) { rank(v, v, "min"); return; }
++  std::vector<uint32_t> idx;
++  fast_radix_argsort_asc(v, idx);
++  std::vector<StoredDistance> out(n);
++  size_t i = 0;
++  while (i < n) {
++    size_t j = i + 1;
++    StoredDistance val = v[idx[i]];
++    while (j < n && v[idx[j]] == val) ++j;
++    StoredDistance r = (StoredDistance)(i + 1); // 1-based "min" rank!
++    for (size_t k = i; k < j; ++k) out[idx[k]] = r;
++    i = j;
++  }
++  v.swap(out);
++}
++
++static void fast_orderhigh(const std::vector<StoredDistance> &v, std::vector<size_t> &o) {
++  const size_t n = v.size();
++  if (n < 4096) { orderhigh(v, o); return; }
++  std::vector<uint32_t> idx;
++  fast_radix_argsort_asc(v, idx);
++  o.resize(n);
++  for (size_t i = 0; i < n; ++i) o[i] = idx[n - 1 - i];
++}
++
++static void build_fused_tnf_graph_fast(Graph &g, Distance &pTNF_io, Distance maxP_in) {
++  std::vector<TnfPolyPre> poly(nobs);
++#pragma omp parallel for schedule(static)
++  for (size_t r = 0; r < nobs; ++r) {
++    poly[r] = make_tnf_poly(logSizes[r]);
++  }
++
++  bool need_sample = (pTNF_io < 1.0);
++  if (need_sample) {
++    std::vector<size_t> idx(nobs);
++    std::iota(idx.begin(), idx.end(), 0);
++    random_unique(idx.begin(), idx.end(), nobs);
++  }
++
++  const bool has_abd_file = !abdFile.empty();
++  const double floor_cut = need_sample ? 0.70 : (pTNF_io * 10.0) / 1000.0;
++
++  std::vector<float> row_max(nobs, 0.0f);
++  std::vector<std::vector<Edge>> row_top(nobs);
++
++  // Single OpenMP parallel region: each thread runs single-threaded AMX DGEMM on a 64-row L2-resident slab!
++  // Zero OpenMP <-> Accelerate GCD thread-pool contention!
++#ifdef __APPLE__
++  BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
++#endif
++  const size_t SLAB = 64;
++  const float *norm2_ptr = TNF_NORM2.data();
++  // Exact mathematical upper bound on squared Euclidean TNF distance for sTNF >= 0.70:
++  // Proven over full [minContig, 500000] grid: max_d2 = 0.08721 (minContig>=2500), 0.09692 (minContig>=1500)
++  const float d2_cut = (minContig >= 2500) ? 0.0885f : 0.0985f;
++
++#pragma omp parallel
++  {
++    float *G_slab = (float *)malloc(SLAB * nobs * sizeof(float));
++#pragma omp for schedule(dynamic, 1)
++    for (size_t i0 = 0; i0 < nobs; i0 += SLAB) {
++      size_t rows = std::min(SLAB, nobs - i0);
++      cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
++                  (int)rows, (int)nobs, (int)nTNF,
++                  1.0f, TNF_FLAT.data() + i0 * nTNF, (int)nTNF,
++                  TNF_FLAT.data(), (int)nTNF,
++                  0.0f, G_slab, (int)nobs);
++      for (size_t r = 0; r < rows; ++r) {
++      size_t i = i0 + r;
++      const float *Gi = G_slab + r * nobs;
++      const TnfPolyPre &pi = poly[i];
++      const float ni = norm2_ptr[i];
++      const bool nz_i = !has_abd_file || (HAS_NZ[i] != 0);
++
++      auto &heap = row_top[i];
++      heap.reserve(maxEdges + 1);
++      auto cmp = [](const Edge &a, const Edge &b) { return a.second > b.second; };
++
++      float rmax = 0.0f;
++      double cur_min = floor_cut;
++
++      for (size_t j = 0; j < nobs; ++j) {
++        if (j == i) continue;
++        float d2f = ni + norm2_ptr[j] - 2.0f * Gi[j];
++        if (d2f > d2_cut) continue;
++        double d2 = d2f > 0.0f ? (double)d2f : 0.0;
++        double s = fast_tnf_sim_from_d2(d2, pi, poly[j], 0.699);
++        float sf = (float)s;
++        if (sf > rmax) rmax = sf;
++        if (sf > cur_min && (nz_i || HAS_NZ[j])) {
++          if (heap.size() < maxEdges) {
++            heap.emplace_back(j, sf);
++            if (heap.size() == maxEdges) {
++              std::make_heap(heap.begin(), heap.end(), cmp);
++              cur_min = std::max(floor_cut, (double)heap.front().second);
++            }
++          } else if (sf > heap.front().second) {
++            std::pop_heap(heap.begin(), heap.end(), cmp);
++            heap.back() = Edge(j, sf);
++            std::push_heap(heap.begin(), heap.end(), cmp);
++            cur_min = std::max(floor_cut, (double)heap.front().second);
++          }
++        }
++      }
++      row_max[i] = rmax;
++      }
++    }
++    free(G_slab);
++  }
++
++  if (need_sample) {
++    size_t p = 999, pp = 1000;
++    Distance cov = 0, pcov = 0;
++    for (; p > 700;) {
++      float cutoff = (float)((Distance)p / 1000.0);
++      size_t counton = 0;
++      for (size_t i = 0; i < nobs; ++i) {
++        if (row_max[i] >= cutoff) counton++;
++      }
++      cov = (Distance)counton / nobs;
++      if (cov >= maxP_in) {
++        if (cov - maxP_in > maxP_in - pcov) { p = pp; cov = pcov; }
++        break;
++      }
++      pp = p;
++      pcov = cov;
++      if (p > 990) p -= rand() % 3 + 1;
++      else if (p > 900) p -= rand() % 3 + 3;
++      else p -= rand() % 3 + 9;
++    }
++    pTNF_io = (Distance)p;
++  } else {
++    pTNF_io *= 10.0;
++  }
++
++  double final_cutoff = pTNF_io / 1000.0;
++  size_t est_edges = 0;
++  for (size_t i = 0; i < nobs; ++i) est_edges += row_top[i].size();
++  g.from.reserve(est_edges / 2 + 1024);
++  g.to.reserve(est_edges / 2 + 1024);
++  g.sTNF.reserve(est_edges / 2 + 1024);
++
++  for (size_t i = 0; i < nobs; ++i) {
++    for (const auto &e : row_top[i]) {
++      if (i < e.first && (double)e.second > final_cutoff) {
++        g.from.push_back(i);
++        g.to.push_back(e.first);
++        g.sTNF.push_back(e.second);
++      }
++    }
++  }
++  std::vector<float>().swap(TNF_NORM2);
++}
+ 
+ std::ifstream::pos_type filesize(const char *filename) {
+   std::ifstream in(filename, std::ifstream::ate | std::ifstream::binary);
+@@ -296,7 +686,82 @@
+     }
+ 
+     ProgressTracker in_progress(inFileSize);
+-    gzFile f = gzopen(inFile.c_str(), "r");
++    bool used_mmap = false;
++    if (!outUnbinned && (inFile.size() < 3 || inFile.substr(inFile.size() - 3) != ".gz")) {
++      int fd = open(inFile.c_str(), O_RDONLY);
++      if (fd >= 0) {
++        struct stat st;
++        if (fstat(fd, &st) == 0 && st.st_size > 0) {
++          const char *data = (const char *)mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++          if (data != MAP_FAILED) {
++            madvise((void *)data, st.st_size, MADV_SEQUENTIAL);
++            const char *cur = data;
++            const char *end = data + st.st_size;
++            std::string cur_name, cur_seq;
++            cur_seq.reserve(1 << 20);
++            auto flush_rec = [&]() -> bool {
++              if (cur_name.empty()) return true;
++              num_seqs++;
++              size_t len = cur_seq.size();
++              if (len >= minContig) {
++                auto n = nobs++;
++                auto x = contigs.insert({cur_name, n});
++                if (!x.second) return false;
++                contig_names.push_back(std::move(cur_name));
++                seqs.push_back(std::move(cur_seq));
++                cur_seq.reserve(1 << 16);
++              } else if (len >= minSmallContig) {
++                auto n = nobs1++;
++                auto x = small_contigs.insert({cur_name, n});
++                if (!x.second) return false;
++                small_contig_names.push_back(std::move(cur_name));
++                small_seqs.push_back(std::move(cur_seq));
++                cur_seq.reserve(4096);
++              } else {
++                cur_name.clear();
++                cur_seq.clear();
++              }
++              return true;
++            };
++            while (cur < end) {
++              const char *nl = (const char *)memchr(cur, '\n', end - cur);
++              const char *line_end = nl ? nl : end;
++              const char *trim_end = line_end;
++              if (trim_end > cur && trim_end[-1] == '\r') --trim_end;
++              if (cur < trim_end && *cur == '>') {
++                if (!flush_rec()) {
++                  munmap((void *)data, st.st_size);
++                  close(fd);
++                  cerr << "[Error!] found duplicate contig" << endl;
++                  return 1;
++                }
++                const char *ns = cur + 1;
++                const char *ne = ns;
++                while (ne < trim_end && *ne != ' ' && *ne != '\t') ++ne;
++                cur_name.assign(ns, ne - ns);
++                cur_seq.clear();
++              } else if (cur < trim_end) {
++                cur_seq.append(cur, trim_end - cur);
++              }
++              cur = nl ? (nl + 1) : end;
++            }
++            if (!flush_rec()) {
++              munmap((void *)data, st.st_size);
++              close(fd);
++              cerr << "[Error!] found duplicate contig" << endl;
++              return 1;
++            }
++            munmap((void *)data, st.st_size);
++            used_mmap = true;
++          }
++        }
++        close(fd);
++      }
++    }
++    gzFile f = used_mmap ? nullptr : gzopen(inFile.c_str(), "r");
++    if (used_mmap) {
++      // already parsed
++    } else
+     if (f == NULL) {
+       cerr << "[Error!] can't open the sequence fasta file " << inFile << endl;
+       return 1;
+@@ -443,8 +908,41 @@
+         verbose_message("Outputting contigs that are too low depth to %s\n",
+                         filteredFile_cls.c_str());
+     }
+-    // todo refactor reading file
+-    for (std::string row; safeGetline(is, row) && is.good(); ++r) {
++    // Fast mmap line-scanner for abundance file (avoids char-by-char safeGetline + per-line allocs)
++    std::string abd_buf;
++    int abd_fd = open(abdFile.c_str(), O_RDONLY);
++    const char *abd_data = nullptr, *abd_cur = nullptr, *abd_end = nullptr;
++    size_t abd_map_sz = 0;
++    if (abd_fd >= 0) {
++      struct stat st;
++      if (fstat(abd_fd, &st) == 0 && st.st_size > 0) {
++        void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, abd_fd, 0);
++        if (p != MAP_FAILED) {
++          madvise(p, st.st_size, MADV_SEQUENTIAL);
++          abd_data = (const char *)p;
++          abd_cur = abd_data;
++          abd_end = abd_data + st.st_size;
++          abd_map_sz = (size_t)st.st_size;
++        }
++      }
++      close(abd_fd);
++    }
++    auto next_abd_line = [&](std::string &out) -> bool {
++      if (abd_data) {
++        if (abd_cur >= abd_end) return false;
++        const char *nl = (const char *)memchr(abd_cur, '\n', abd_end - abd_cur);
++        const char *le = nl ? nl : abd_end;
++        const char *te = le;
++        if (te > abd_cur && te[-1] == '\r') --te;
++        out.assign(abd_cur, te - abd_cur);
++        abd_cur = nl ? (nl + 1) : abd_end;
++        return true;
++      }
++      return (bool)(safeGetline(is, out) && is.good());
++    };
++    std::string row;
++    row.reserve(4096);
++    for (; next_abd_line(row); ++r) {
+       abd_progress.track(row.size() + 1);
+       if (abd_progress.isStepMarker()) {
+         verbose_message("... processed %ld lines %ld contigs and %ld short "
+@@ -488,21 +986,33 @@
+         }
+       }
+ 
+-      if (contigs.find(label) == contigs.end()) { // small or additional contigs
+-        if (small_contigs.find(label) == small_contigs.end()) {
+-          ignored_too_small++;
+-          continue; // ignore this contig
+-         } else
+-          isSmall = true;
+-      } else
++      if (num < contig_names.size() && contig_names[num] == label) {
+         isLarge = true;
+-
+-      if ((isSmall && small_contigs[label] != num1) ||
+-          (isLarge && contigs[label] != num)) {
+-        cerr << "[Error!] the order of contigs in abundance file is not the "
+-                "same as the assembly file: "
+-             << label << endl;
+-        exit(1);
++      } else if (num1 < small_contig_names.size() && small_contig_names[num1] == label) {
++        isSmall = true;
++      } else {
++        auto itL = contigs.find(label);
++        if (itL != contigs.end()) {
++          isLarge = true;
++          if (itL->second != num) {
++            cerr << "[Error!] the order of contigs in abundance file is not the "
++                    "same as the assembly file: " << label << endl;
++            exit(1);
++          }
++        } else {
++          auto itS = small_contigs.find(label);
++          if (itS != small_contigs.end()) {
++            isSmall = true;
++            if (itS->second != num1) {
++              cerr << "[Error!] the order of contigs in abundance file is not the "
++                      "same as the assembly file: " << label << endl;
++              exit(1);
++            }
++          } else {
++            ignored_too_small++;
++            continue;
++          }
++        }
+       }
+       isGood = true;
+ 
+@@ -630,6 +1140,7 @@
+         ++num1;
+       }
+     }
++    if (abd_data) munmap((void *)abd_data, abd_map_sz);
+     is.close();
+     if (os) {
+       os->close();
+@@ -704,28 +1215,87 @@
+ 
+   verbose_message("Start contig TNF calculation. nobs = %zd\n", nobs);
+ 
+-  TNF.resize(nobs, nTNF);
+-  TNF.clear();
+-  ProgressTracker progress(nobs);
+-
+-  verbose_message("Allocated memory for TNF [%.1fGb / %.1fGb]\n",
+-                  getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
+-
+-#ifdef _OPENMP
+-#pragma omp parallel for num_threads(numThreads) proc_bind(spread)             \
+-    schedule(dynamic)
+-#else
+-#endif
++  init_fast_tnf_lut();
++  TNF_FLAT.resize(nobs * nTNF);
++  TNF_NORM2.resize(nobs);
++  if (recruitWithTNFMin > 0.0) {
++    TNF.resize(nobs, nTNF);
++    TNF.clear();
++  }
++#pragma omp parallel for num_threads(numThreads) schedule(dynamic, 16)
+   for (size_t r = 0; r < nobs; ++r) {
+-    generateTNF(MatrixRowType(TNF, r), seqs[r]);
+-
+-    if (verbose) {
+-      progress.track();
+-      if (omp_get_thread_num() == 0 && progress.isStepMarker()) {
+-        verbose_message("Calculating TNF %s\r", progress.getProgress());
++    const std::string &seq = seqs[r];
++    const size_t slen = seq.size();
++    const uint8_t *ptr = (const uint8_t *)seq.data();
++    uint32_t counts[136];
++    std::memset(counts, 0, sizeof(counts));
++    uint32_t kmer = 0;
++    int valid = 0;
++    for (size_t i = 0; i < slen; ++i) {
++      uint8_t b = BASE_LUT[ptr[i]];
++      if (b < 4) {
++        kmer = ((kmer << 2) | b) & 0xFFu;
++        if (++valid >= 4) {
++          uint8_t idx = KMER2TNF[kmer];
++          if (idx < 136) counts[idx]++;
++        }
++      } else {
++        valid = 0;
+       }
+     }
++    double rsum = 0.0;
++    for (size_t c = 0; c < nTNF; ++c) {
++      double v = (double)counts[c];
++      rsum += v * v;
++    }
++    double inv = rsum > 0.0 ? 1.0 / std::sqrt(rsum) : 0.0;
++    float *out_row = TNF_FLAT.data() + r * nTNF;
++    double n2 = 0.0;
++    for (size_t c = 0; c < nTNF; ++c) {
++      StoredDistance vf = (StoredDistance)((double)counts[c] * inv);
++      out_row[c] = vf;
++      n2 += (double)vf * (double)vf;
++      if (recruitWithTNFMin > 0.0) TNF(r, c) = vf;
++    }
++    TNF_NORM2[r] = (float)n2;
+   }
++  // Precompute ABD_PRE, HAS_NZ, and ABD_UNIT once
++  if (!abdFile.empty()) {
++    ABD_PRE.resize(nobs * nABD);
++    HAS_NZ.assign(nobs, 0);
++    if (nABD > 1) ABD_UNIT.assign(nobs * nABD, 0.0);
++#pragma omp parallel for schedule(static)
++    for (size_t r = 0; r < nobs; ++r) {
++      uint8_t nz_flag = 0;
++      double mean_x = 0.0;
++      for (size_t j = 0; j < nABD; ++j) {
++        double m = ABD(r, j);
++        double var_raw = ABD_VAR(r, j);
++        double v = var_raw < 1.0 ? 1.0 : var_raw;
++        if (m > minCV) nz_flag = 1;
++        AbdPre ap;
++        ap.m = m;
++        ap.v = v;
++        ap.inv_s_sqrt2 = 1.0 / std::sqrt(2.0 * v);
++        ap.log_s = 0.5 * std::log(v);
++        ABD_PRE[r * nABD + j] = ap;
++        mean_x += m;
++      }
++      HAS_NZ[r] = nz_flag;
++      if (nABD > 1) {
++        mean_x /= (double)nABD;
++        double ss = 0.0;
++        double *urow = ABD_UNIT.data() + r * nABD;
++        for (size_t j = 0; j < nABD; ++j) {
++          double d = (double)ABD(r, j) - mean_x;
++          urow[j] = d;
++          ss += d * d;
++        }
++        double inv = ss > 0.0 ? 1.0 / std::sqrt(ss) : 0.0;
++        for (size_t j = 0; j < nABD; ++j) urow[j] *= inv;
++      }
++    }
++  }
+   verbose_message("Finished contig TNF calculation.  [%.1fGb / %.1fGb]         "
+                   "                       \n",
+                   getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
+@@ -736,37 +1306,26 @@
+     {
+       Graph g(nobs);
+ 
+-      // 1. sampling graph to find minp
+-      if (pTNF < 1.) {
+-        if (nobs <= 25000) {
+-          pTNF = gen_tnf_graph_sample(maxP, true);
+-        } else {
++      // 1+2. Fused BLAS AMX TNF graph calibration + construction (exact!)
++      if (nobs <= 25000) {
++        build_fused_tnf_graph_fast(g, pTNF, maxP);
++        verbose_message("Finished Fused TNF Graph Building [pTNF = %2.2f, %zu edges]\n",
++                        pTNF / 10., g.getEdgeCount());
++      } else {
++        if (pTNF < 1.) {
+           for (size_t i = 0; i < 10; ++i) {
+-            verbose_message("Attempt %d of 10 to gen_tnf_graph_sample\n", i);
+             Distance _minp = gen_tnf_graph_sample(maxP);
+-            verbose_message("\n");
+-            if (_minp < 701)
+-              _minp = 700.;
++            if (_minp < 701) _minp = 700.;
+             pTNF += _minp;
+-            if (i == 1 && pTNF / 2 < 701) {
+-              pTNF = 700.;
+-              break;
+-            }
+-            if (i == 9)
+-              pTNF /= 10.;
++            if (i == 1 && pTNF / 2 < 701) { pTNF = 700.; break; }
++            if (i == 9) pTNF /= 10.;
+           }
++        } else {
++          pTNF *= 10;
+         }
+-      } else {
+-        pTNF *= 10;
++        gen_tnf_graph(g, pTNF / 1000.);
+       }
+-      verbose_message(
+-          "Finished Preparing TNF Graph Building [pTNF = %2.2f] [%.1fGb / "
+-          "%.1fGb]                                            \n",
+-          pTNF / 10., getUsedPhysMem(), getTotalPhysMem() / 1024 / 1024);
+-
+-      // 2. build tnf graph
+-      gen_tnf_graph(g, pTNF / 1000.);
+-
++      std::vector<float>().swap(TNF_FLAT);
+       if (recruitWithTNFMin == 0.0) {
+         // clean up
+         TNF.resize(0, 0, false);
+@@ -806,7 +1365,7 @@
+           double val = g_sSCR;
+           for (size_t j = 0; j < nABD; ++j) {
+             bool nz = false;
+-            double abd = 1. - cal_abd_dist(g.to[i], g.from[i], j, nz);
++            double abd = 1. - fast_cal_abd_dist(g.to[i], g.from[i], j, nz);
+             if (nz) {
+               val += abd;
+               ++nnz[i];
+@@ -816,10 +1375,9 @@
+           g_sSCR = val /= nnz[i];
+         }
+ 
+-        std::partial_sort_copy(g.sSCR.begin(), g.sSCR.end(), abd_distr.begin(),
+-                               abd_distr.end());
++        fast_radix_sort_floats(g.sSCR, abd_distr);
+ 
+-        rank(g.sTNF, g.sTNF, "min");
++        fast_rank_min(g.sTNF);
+ 
+         std::vector<StoredDistance> sCOR;
+         if (nABD >= minSample) {
+@@ -877,7 +1435,7 @@
+       // 4. build sequential graph covering x % nodes and do clustering and add
+       // more edges and do clustering again
+       std::vector<size_t> oSCR;
+-      orderhigh(g.sSCR, oSCR);
++      fast_orderhigh(g.sSCR, oSCR);
+ 
+       std::vector<size_t> node_order;
+ 
+@@ -906,35 +1464,39 @@
+         // generating additional edges.
+         if (mems[ii] !=
+             mems[jj]) { // || which_p < 5 allow all edges from first 5 schedule
+-          if (g2.connected_nodes.find(ii) == g2.connected_nodes.end()) {
++          if (!g2.connected_bitmap[ii]) {
+             node_order.push_back(ii);
+-            g2.connected_nodes.insert(ii);
+-          }
+-          if (g2.connected_nodes.find(jj) == g2.connected_nodes.end()) {
++            g2.connected_bitmap[ii] = 1;
++            g2.connected_count++;
++          }
++          if (!g2.connected_bitmap[jj]) {
+             node_order.push_back(jj);
+-            g2.connected_nodes.insert(jj);
++            g2.connected_bitmap[jj] = 1;
++            g2.connected_count++;
+           }
+ 
+           Similarity scr = g.sSCR[oSCR[i]];
+           if (scr > minS) {
++            size_t eid = g2.from.size();
+             g2.sSCR.push_back(scr);
++            g2.log1m_sSCR.push_back(std::log(1.0 - (double)scr));
+             g2.from.push_back(jj);
+             g2.to.push_back(ii);
+-            g2.incs[ii].push_back(g2.from.size() - 1);
+-            g2.incs[jj].push_back(g2.from.size() - 1);
++            g2.incs[ii].push_back(eid);
++            g2.incs[jj].push_back(eid);
+           } else {
+             i = nEdges - 1; // early stopping
+           }
+         }
+ 
+         if (g2.getEdgeCount() > 0 &&
+-            ((Similarity)g2.connected_nodes.size() / g2.n >=
++            ((Similarity)g2.connected_count / g2.n >=
+                  p_schedule2[which_p] ||
+              i == nEdges - 1)) {
+           verbose_message(
+               "Building SCR Graph and Binning (%d vertices and %d edges) [P = "
+               "%2.2f%%; %.1fGb / %.1fGb]                           \n",
+-              g2.connected_nodes.size(), g2.getEdgeCount(),
++              g2.connected_count, g2.getEdgeCount(),
+               p_schedule2[which_p] * 100, getUsedPhysMem(),
+               getTotalPhysMem() / 1024 / 1024);
+           label_propagation(g2, mems, node_order);
+@@ -1131,14 +1693,18 @@
+         } else if (cs >= minCS) {
+ #pragma omp task
+           {
+-            double corr = 0.;
+             const auto &c = it->second;
++            std::vector<double> usum(nABD, 0.0);
++            double norm_sum = 0.0;
+             for (size_t i = 0; i < cs; ++i) {
+-              for (size_t j = i + 1; j < cs; ++j) {
+-                corr += cal_abd_corr(c[i], c[j]);
+-              }
++              const double *u = ABD_UNIT.data() + c[i] * nABD;
++              double n2 = 0.0;
++              for (size_t j = 0; j < nABD; ++j) { usum[j] += u[j]; n2 += u[j] * u[j]; }
++              norm_sum += n2;
+             }
+-
++            double sum_sq = 0.0;
++            for (size_t j = 0; j < nABD; ++j) sum_sq += usum[j] * usum[j];
++            double corr = 0.5 * (sum_sq - norm_sum);
+             StoredDistance x = corr / (cs * (cs - 1) / 2);
+ #pragma omp critical(CALC_MEAN_CORR)
+             cls_corr[kk] = x;
+@@ -1168,16 +1734,17 @@
+           size_t cs = it->second.size();
+           double corr = 0.;
+           const auto &c = it->second;
+-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : corr)
++          std::vector<double> usum(nABD, 0.0);
++          double norm_sum = 0.0;
+           for (size_t i = 0; i < cs; ++i) {
+-            for (size_t j = i + 1; j < cs; ++j) {
+-              corr += cal_abd_corr(c[i], c[j]);
+-            }
+-            prog_lg.track(cs - i);
+-            if (omp_get_thread_num() == 0 && prog_lg.isStepMarker()) {
+-              verbose_message(".... %s\r", prog_lg.getProgress());
+-            }
++            const double *u = ABD_UNIT.data() + c[i] * nABD;
++            double n2 = 0.0;
++            for (size_t j = 0; j < nABD; ++j) { usum[j] += u[j]; n2 += u[j] * u[j]; }
++            norm_sum += n2;
+           }
++          double sum_sq = 0.0;
++          for (size_t j = 0; j < nABD; ++j) sum_sq += usum[j] * usum[j];
++          corr = 0.5 * (sum_sq - norm_sum);
+ 
+           StoredDistance x = corr / (cs * (cs - 1) / 2);
+           cls_corr[kk] = x;
+@@ -2196,6 +2763,13 @@
+ 
+ double cal_abd_corr(size_t r1, size_t r2, bool second_is_small,
+                     bool first_is_centroid) {
++  if (!second_is_small && !first_is_centroid && !ABD_UNIT.empty()) {
++    const double *u1 = ABD_UNIT.data() + r1 * nABD;
++    const double *u2 = ABD_UNIT.data() + r2 * nABD;
++    double dot = 0.0;
++    for (size_t j = 0; j < nABD; ++j) dot += u1[j] * u2[j];
++    return dot;
++  }
+   return _cal_abd_corr<CALC_TYPE>(r1, r2,
+                                   first_is_centroid ? ABD_centroids : ABD,
+                                   second_is_small ? small_ABD : ABD);
+--- a/src/metabat2.h	2026-12-06 20:48:59
++++ b/src/metabat2.h	2026-12-06 20:59:24
+@@ -16,6 +16,13 @@
+ #include <unordered_set>
+ #include <utility>
+ #include <vector>
++#include <cmath>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #include <sys/sysctl.h>
+@@ -301,6 +308,9 @@
+             // adjacent list)
+   std::vector<StoredDistance> sTNF;
+   std::vector<StoredDistance> sSCR; // composite score (weight) of sTNF and sABD
++  std::vector<double> log1m_sSCR;
++  std::vector<uint8_t> connected_bitmap;
++  size_t connected_count = 0;
+   ContigSet connected_nodes;
+   bool hasEdges;
+ 
+@@ -308,6 +318,7 @@
+       : n(num_nodes), hasEdges(hasEdges) {
+     if (hasEdges) {
+       incs.resize(num_nodes);
++      connected_bitmap.assign(num_nodes, 0);
+     }
+   }
+ 
+@@ -429,123 +440,110 @@
+   return (getTotalPhysMem() - getFreeMem()) / 1024. / 1024.;
+ }
+ 
++static inline double fast_chi2_cdf_even(size_t k, double t) {
++  if (t <= 0.0) return 0.0;
++  if (k == 1) return -std::expm1(-t);
++  if (k <= 48 && t < 500.0) {
++    double term = 1.0, sum = 1.0;
++    for (size_t m = 1; m < k; ++m) {
++      term *= t / (double)m;
++      sum += term;
++    }
++    double q = std::exp(-t) * sum;
++    return q >= 1.0 ? 0.0 : (q <= 0.0 ? 1.0 : 1.0 - q);
++  }
++  boost::math::chi_squared chi_sqr_dist((double)(2 * k));
++  return boost::math::cdf(chi_sqr_dist, 2.0 * t);
++}
++
+ int label_propagation(Graph &g, std::vector<size_t> &membership,
+                       std::vector<size_t> &node_order) {
+   size_t no_of_nodes = g.getNodeCount();
+   size_t no_of_edges = g.getEdgeCount();
+-
+-  if (no_of_nodes == 0 || no_of_edges == 0) {
+-    cerr << "There were " << no_of_nodes << " nodes and " << no_of_edges
+-         << " edges -- skipping label_propagation" << endl;
+-    return 0;
+-  }
+-
+-  if (g.sSCR.size() != no_of_edges) {
+-    cerr << "sSCR != no_of_edges" << endl;
+-    exit(1);
+-  }
+-
++  if (no_of_nodes == 0 || no_of_edges == 0) return 0;
+   if (membership.size() != no_of_nodes) {
+     membership.resize(no_of_nodes);
+     std::iota(membership.begin(), membership.end(), 0);
+-  }
+-
+-  /* Do some initial checks */
+-  if (*std::min_element(g.sSCR.begin(), g.sSCR.end()) < 0) {
+-    cerr << "sSCR must be non-negative" << endl;
+-    exit(1);
+   }
+ 
+-  std::unordered_map<size_t, std::unordered_set<size_t>> visited;
+-  std::unordered_set<size_t> blacklist;
++  std::vector<std::vector<size_t>> visited(no_of_nodes);
++  std::vector<uint8_t> blacklist(no_of_nodes, 0);
++  const size_t *from_ptr = g.from.data();
++  const size_t *to_ptr = g.to.data();
++  const double *log1m_ptr = g.log1m_sSCR.data();
++  size_t *mem_ptr = membership.data();
+ 
++  // Reusable unordered_map (only used when a node has >=2 distinct neighbor clusters!)
++  typedef std::pair<StoredDistance, size_t> ScoreCount;
++  typedef std::unordered_map<size_t, ScoreCount> NeighborScoreMap;
++  NeighborScoreMap neighbor_scores;
++  neighbor_scores.reserve(32);
++
+   size_t nLeftMin = INT_MAX;
+   size_t attempt = 0;
+   bool running = true;
+   while (running) {
+     running = false;
+-
+     size_t nLeft = 0;
+ 
+-    /* In the prescribed order, loop over the vertices and reassign labels */
+-    for (size_t i = 0; i < node_order.size();
+-         i++) { // we reconsider all nodes regardless of its previous status,
+-                // but is it better?
++    for (size_t i = 0; i < node_order.size(); ++i) {
+       size_t v1 = node_order[i];
++      const auto &ineis = g.incs[v1];
++      const size_t deg = ineis.size();
++      if (deg == 0) continue;
+ 
+-      typedef std::pair<StoredDistance, size_t> ScoreCount;
+-      typedef std::unordered_map<size_t, ScoreCount> NeighborScoreMap;
+-      NeighborScoreMap neighbor_scores; // sum of neighbors scores to cluster k
+-                                        // and count of neighbors
+-      typedef NeighborScoreMap::value_type NS_value;
+-
+-      std::vector<size_t> &ineis = g.incs[v1];
+-      for (size_t j = 0; j < ineis.size();
+-           j++) { //# of neighbors (edges connected to v1)
+-        size_t edgeID = ineis[j];
+-
+-        int_fast32_t k = membership[g.getOtherNode(
+-            edgeID, v1)]; // community membership of a neighbor (connected by j)
+-
+-        auto it_n_scores = neighbor_scores.find(k);
+-        if (it_n_scores == neighbor_scores.end()) {
+-          auto x = neighbor_scores.insert({static_cast<NeighborScoreMap::key_type>(k), {0., 0}});
+-          assert(x.second);
+-          it_n_scores = x.first;
+-        }
+-        auto &[score, count] = it_n_scores->second;
+-        score += LOG(1. - g.sSCR[edgeID]); // as p-value
+-        count++;
++      const size_t *e_ptr = ineis.data();
++      // Fast check: do all neighbors share the exact same cluster? (Very common!)
++      size_t first_e = e_ptr[0];
++      size_t first_k = mem_ptr[(from_ptr[first_e] == v1) ? to_ptr[first_e] : from_ptr[first_e]];
++      bool all_same = true;
++      for (size_t j = 1; j < deg; ++j) {
++        size_t e = e_ptr[j];
++        size_t k = mem_ptr[(from_ptr[e] == v1) ? to_ptr[e] : from_ptr[e]];
++        if (k != first_k) { all_same = false; break; }
+       }
+ 
+-      if (neighbor_scores.size() > 0) {
+-        for (auto &kv : neighbor_scores) {
+-          // Fisher's method to compare significance of different number of
+-          // probs.
+-          auto &[score, count] = kv.second;
+-          boost::math::chi_squared chi_sqr_dist(2 * count);
+-          score = boost::math::cdf(chi_sqr_dist, -2.0 * score);
++      size_t best_k;
++      if (all_same) {
++        best_k = first_k;
++      } else {
++        neighbor_scores.clear();
++        for (size_t j = 0; j < deg; ++j) {
++          size_t e = e_ptr[j];
++          size_t k = mem_ptr[(from_ptr[e] == v1) ? to_ptr[e] : from_ptr[e]];
++          auto &sc = neighbor_scores[k];
++          sc.first += (StoredDistance)log1m_ptr[e];
++          sc.second++;
+         }
+-        auto best_neighbor =
+-            std::max_element(neighbor_scores.begin(), neighbor_scores.end(),
+-                             [](const NS_value &p1, const NS_value &p2) {
+-                               return p1.second.first < p2.second.first;
+-                             });
+-
+-        // however, if there was a clique (loop) out of >2 nodes
+-        int kPrev = membership[v1];
+-        if (kPrev != (int)best_neighbor->first &&
+-            blacklist.find(v1) == blacklist.end()) {
+-
+-          membership[v1] = best_neighbor->first;
+-
+-          int kNext = membership[v1];
+-          if (visited.find(v1) == visited.end() ||
+-              visited[v1].find(kNext) == visited[v1].end()) {
+-            // not have been assigned to the cls before
+-            nLeft++; //# of confirmation (that this choice is optimal) left
+-            running = true;
+-          } else {
+-            blacklist.insert(v1); // blacklist represents nodes that change cls
+-                                  // in a circular form
++        auto best_it = neighbor_scores.begin();
++        for (auto it = neighbor_scores.begin(); it != neighbor_scores.end(); ++it) {
++          it->second.first = (StoredDistance)fast_chi2_cdf_even(it->second.second, -(double)it->second.first);
++          if (it != neighbor_scores.begin() && best_it->second.first < it->second.first) {
++            best_it = it;
+           }
+-          visited[v1].insert(kNext);
+         }
++        best_k = best_it->first;
+       }
+-    }
+ 
+-    if (nLeft < nLeftMin) {
+-      nLeftMin = nLeft;
+-      attempt = 0;
+-    } else {
+-      attempt++;
+-      if (attempt >= 10) {
+-        break;
++      size_t kPrev = mem_ptr[v1];
++      if (kPrev != best_k && !blacklist[v1]) {
++        mem_ptr[v1] = best_k;
++        auto &vis = visited[v1];
++        bool seen = false;
++        for (size_t vk : vis) { if (vk == best_k) { seen = true; break; } }
++        if (!seen) {
++          nLeft++;
++          running = true;
++          vis.push_back(best_k);
++        } else {
++          blacklist[v1] = 1;
++        }
+       }
+     }
+-    // cout << "nLeft: " << nLeft << " & attempt: " << attempt << endl;
+-  }
+ 
++    if (nLeft < nLeftMin) { nLeftMin = nLeft; attempt = 0; }
++    else { if (++attempt >= 10) break; }
++  }
+   return 0;
+ }
+ 

@@ -1,0 +1,56 @@
+# Build outputs
+target/
+*.o
+*.so
+*.dylib
+*.a
+crates/bm-qc/bm-qc
+tools/speedups/bettercheck/bettercheck
+tools/speedups/bettercheck/build_ko_sketch
+tools/speedups/hyper_multik/hyper_multik
+tools/speedups/fastcov3/fastcov3_kcov
+tools/speedups/sb2_native/sb2_native
+tools/speedups/sb2_native/sb2_native_depth
+tools/speedups/skani_turbo/skani_turbo
+tools/speedups/skani_turbo/skani_csr
+tools/bin/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Data, models and run outputs (never commit)
+/data/*
+!/data/niche_hotspots_verified.csv
+!/data/era_summary.csv
+!/data/counterfactual_model.json
+db/
+scratch/
+archive/
+out/
+bench/results/
+*.fa
+*.fasta
+*.fna
+*.faa
+*.fq
+*.fastq
+*.gz
+*.zst
+*.sketch
+*.bin
+*.npz
+*.parquet
+*.sqlite
+*.log
+
+# Secrets and local config
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

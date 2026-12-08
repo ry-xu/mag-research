@@ -1,0 +1,13 @@
+[package]
+name = "bm-scg"
+version = "0.2.0"
+edition = "2021"
+description = "FastSCG v2 (4-kingdom quantized Plan-7 HMM + spliced-exon euk255 + multi-table codes 1/4/11/15/25) + XKing v2 36-feature extractor + Diploid ANI/synteny helper"
+
+[dependencies]
+# Zero external crates.io dependencies for 100% offline reproducible builds; links system libz (-lz).
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
